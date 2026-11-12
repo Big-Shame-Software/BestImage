@@ -4,6 +4,10 @@ import SwiftUI
 struct BestImageApp: App {
     @StateObject private var model = AppModel()
 
+    init() {
+        Diagnostics.startWatchdog()
+    }
+
     var body: some Scene {
         WindowGroup("BestImage") {
             ContentView()

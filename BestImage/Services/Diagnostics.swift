@@ -73,13 +73,14 @@ enum Diagnostics {
         let enabled = isEnabled
         let label = enabled ? "\(name) \(detail())" : ""
         let before = enabled ? footprintMB() : 0
+        if enabled { logger.notice("\(label, privacy: .public): start, footprint \(before, format: .fixed(precision: 1)) MB") }
         let start = DispatchTime.now().uptimeNanoseconds
         defer {
             signposter.endInterval(name, interval)
             if enabled {
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
                 let after = footprintMB()
-                logger.debug("\(label, privacy: .public): \(ms, format: .fixed(precision: 1)) ms, footprint \(before, format: .fixed(precision: 1)) → \(after, format: .fixed(precision: 1)) MB")
+                logger.notice("\(label, privacy: .public): \(ms, format: .fixed(precision: 1)) ms, footprint \(before, format: .fixed(precision: 1)) → \(after, format: .fixed(precision: 1)) MB")
             }
         }
         return try body()
@@ -98,22 +99,75 @@ enum Diagnostics {
         let enabled = isEnabled
         let label = enabled ? "\(name) \(detail())" : ""
         let before = enabled ? footprintMB() : 0
+        if enabled { logger.notice("\(label, privacy: .public): start, footprint \(before, format: .fixed(precision: 1)) MB") }
         let start = DispatchTime.now().uptimeNanoseconds
         defer {
             signposter.endInterval(name, interval)
             if enabled {
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
                 let after = footprintMB()
-                logger.debug("\(label, privacy: .public): \(ms, format: .fixed(precision: 1)) ms, footprint \(before, format: .fixed(precision: 1)) → \(after, format: .fixed(precision: 1)) MB")
+                logger.notice("\(label, privacy: .public): \(ms, format: .fixed(precision: 1)) ms, footprint \(before, format: .fixed(precision: 1)) → \(after, format: .fixed(precision: 1)) MB")
             }
         }
         return try await body()
+    }
+
+    /// Starts the main-thread stall watchdog (once), in Debug and `debugLogging` builds only.
+    static func startWatchdog() {
+        guard isEnabled else { return }
+        MainThreadWatchdog.shared.start()
     }
 
     /// A plain log line, only when logging is on.
     static func log(_ logger: Logger, _ message: @autoclosure () -> String) {
         guard isEnabled else { return }
         let text = message()
-        logger.debug("\(text, privacy: .public)")
+        logger.notice("\(text, privacy: .public)")
+    }
+}
+
+/// Pings the main queue every 250 ms from a background timer. When a reply is more than 500 ms late it logs
+/// "main thread blocked N ms" at `.error`, so a freeze says when it happened even in code that isn't instrumented.
+final class MainThreadWatchdog: @unchecked Sendable {
+    static let shared = MainThreadWatchdog()
+
+    private let queue = DispatchQueue(label: "watchdog", qos: .utility)
+    private let lock = NSLock()
+    private var timer: DispatchSourceTimer?
+    private var pingSentAt: UInt64?
+    private var reported = false
+
+    func start() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        source.setEventHandler { [weak self] in self?.tick() }
+        timer = source
+        source.resume()
+    }
+
+    private func tick() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let sent = pingSentAt
+        if sent == nil { pingSentAt = now }
+        let late = sent.map { Double(now - $0) / 1_000_000 }
+        let shouldReport = (late ?? 0) > 500
+        lock.unlock()
+
+        if let late, shouldReport {
+            let footprint = Diagnostics.footprintMB()
+            Diagnostics.ui.error("main thread blocked \(Int(late)) ms, footprint \(footprint, format: .fixed(precision: 0)) MB")
+        }
+        if sent == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.pingSentAt = nil
+                self.lock.unlock()
+            }
+        }
     }
 }
