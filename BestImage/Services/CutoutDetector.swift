@@ -30,6 +30,8 @@ enum CutoutDetector {
         static let visible: UInt8 = 8
         /// Alpha below 128: counts as transparent when describing the border.
         static let lowAlpha: UInt8 = 16
+        /// On a reduced grid only: a 4-neighbour differs in `removed`, so the cutout re-checks this cell's pixels at full size.
+        static let boundary: UInt8 = 32
     }
 
     struct Analysis: Sendable {
@@ -45,6 +47,27 @@ enum CutoutDetector {
         let maskHeight: Int
         /// One byte per mask pixel; see `Flag`.
         let flags: [UInt8]
+        /// The shadow level the analysis used, for re-checking boundary pixels at full size.
+        let shadowLevel: Int
+
+        /// A pixel in a boundary cell is removed when it looks like background at full size (neutral and bright,
+        /// composited over white) and the cell or one of its 4-neighbours was removed.
+        private func refinedRemoval(bytes: UnsafeMutablePointer<UInt8>, offset: Int, cell: Int, mx: Int, my: Int) -> Bool {
+            var nearRemoved = flags[cell] & Flag.removed != 0
+            if !nearRemoved {
+                if mx > 0, flags[cell - 1] & Flag.removed != 0 { nearRemoved = true }
+                else if mx < maskWidth - 1, flags[cell + 1] & Flag.removed != 0 { nearRemoved = true }
+                else if my > 0, flags[cell - maskWidth] & Flag.removed != 0 { nearRemoved = true }
+                else if my < maskHeight - 1, flags[cell + maskWidth] & Flag.removed != 0 { nearRemoved = true }
+            }
+            guard nearRemoved else { return false }
+            let white = 255 - Int(bytes[offset + 3])
+            let r = Int(bytes[offset]) + white
+            let g = Int(bytes[offset + 1]) + white
+            let b = Int(bytes[offset + 2]) + white
+            let luminance = (r * 77 + g * 150 + b * 29) >> 8
+            return max(r, g, b) - min(r, g, b) <= CutoutDetector.maxNeutralChroma && luminance >= shadowLevel
+        }
 
         /// Whether the image pixel at (x, y) was removed by the automatic pass.
         func isRemoved(x: Int, y: Int) -> Bool {
@@ -75,16 +98,34 @@ enum CutoutDetector {
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
 
             let bytes = buffer.assumingMemoryBound(to: UInt8.self)
+            let reduced = maskWidth != width || maskHeight != height
             for y in 0..<height {
                 // Cancelled (a newer preview was requested, or the window closed): stop early.
                 if y & 0x3F == 0, Task.isCancelled {
                     free(buffer)
                     return nil
                 }
+                let my = reduced ? y * maskHeight / height : y
                 for x in 0..<width {
                     let index = y * width + x
                     let override = overrides.isEmpty ? 0 : overrides[index]
-                    guard override == 2 || (override == 0 && isRemoved(x: x, y: y)) else { continue }
+                    let remove: Bool
+                    switch override {
+                    case 1: remove = false
+                    case 2: remove = true
+                    default:
+                        let mx = reduced ? x * maskWidth / width : x
+                        let cell = my * maskWidth + mx
+                        let flag = flags[cell]
+                        if flag & Flag.boundary == 0 {
+                            remove = flag & Flag.removed != 0
+                        } else {
+                            // A cell on the edge of the removed area covers several pixels, some of each kind.
+                            // Decide this pixel by its own colour, if the removed area is next to it.
+                            remove = refinedRemoval(bytes: bytes, offset: index * 4, cell: cell, mx: mx, my: my)
+                        }
+                    }
+                    guard remove else { continue }
                     let o = index * 4
                     bytes[o] = 0
                     bytes[o + 1] = 0
@@ -258,6 +299,25 @@ enum CutoutDetector {
             background = .none
         }
 
+        // On a reduced grid, mark the cells next to the removed area's edge so the cutout can re-check them at full size.
+        if maskWidth != width || maskHeight != height {
+            var marks = [Int]()
+            for y in 0..<maskHeight {
+                if y & 0x3F == 0, Task.isCancelled { return nil }
+                for x in 0..<maskWidth {
+                    let index = y * maskWidth + x
+                    let removed = flags[index] & Flag.removed
+                    if (x > 0 && flags[index - 1] & Flag.removed != removed)
+                        || (x < maskWidth - 1 && flags[index + 1] & Flag.removed != removed)
+                        || (y > 0 && flags[index - maskWidth] & Flag.removed != removed)
+                        || (y < maskHeight - 1 && flags[index + maskWidth] & Flag.removed != removed) {
+                        marks.append(index)
+                    }
+                }
+            }
+            for index in marks { flags[index] |= Flag.boundary }
+        }
+
         // Tight bounds of what is left. Rows and columns with only a few stray pixels are
         // ignored so specks and compression noise do not stretch the box.
         guard !Task.isCancelled else { return nil }
@@ -298,7 +358,8 @@ enum CutoutDetector {
             background: background,
             maskWidth: maskWidth,
             maskHeight: maskHeight,
-            flags: flags
+            flags: flags,
+            shadowLevel: shadowLevel
         )
     }
 

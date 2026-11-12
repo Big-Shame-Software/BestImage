@@ -100,6 +100,34 @@ struct CutoutDetectorTests {
         #expect(!analysis.isRemoved(x: 300, y: 200))
     }
 
+    /// On a reduced grid a mask cell covers two pixels (at 2:1), and the subject's edge can fall inside a cell. The
+    /// cutout re-checks those boundary cells at full size, so it matches a full-size analysis to the pixel.
+    @Test func aReducedCutoutKeepsTheEdgeToThePixel() throws {
+        let width = 600, height = 400
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.1, alpha: 1))
+        context.fill(CGRect(x: 151, y: 101, width: 297, height: 197)) // odd edges, inside 2-pixel cells
+        let image = context.makeImage()!
+
+        let full = try #require(CutoutDetector.analyze(image, maxPixels: Int.max))
+        let reduced = try #require(CutoutDetector.analyze(image, maxPixels: 60_000))
+        #expect(reduced.maskWidth == 300 && full.maskWidth == 600)
+        func alphas(_ analysis: CutoutDetector.Analysis) throws -> [UInt8] {
+            let cutout = try #require(analysis.cutout(from: image, overrides: []))
+            let data = try #require(cutout.dataProvider?.data) as Data
+            return stride(from: 3, to: data.count, by: 4).map { data[$0] }
+        }
+        let expected = try alphas(full)
+        let actual = try alphas(reduced)
+        let differing = zip(expected, actual).filter { ($0 == 0) != ($1 == 0) }.count
+        #expect(differing == 0, "\(differing) pixels differ")
+    }
+
     @Test func aCancelledAnalysisReturnsNil() async {
         let image = sheet()
         let task = Task { CutoutDetector.analyze(image) }
