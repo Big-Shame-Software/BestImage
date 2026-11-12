@@ -27,7 +27,10 @@ final class AppModel: ObservableObject {
     var completedCount: Int { jobs.count { $0.state == .completed } }
     var restoredCount: Int { jobs.count { $0.state == .restored } }
     var failedCount: Int { jobs.count { $0.state == .failed } }
-    var canRestore: Bool { !isProcessing && !isRestoring && completedCount > 0 }
+    var copiedCount: Int { jobs.count { $0.state == .completed && $0.wasCopied } }
+    /// Renamed files that can be put back. Copies never were renamed, so they are left out.
+    var restorableCount: Int { jobs.count { $0.state == .completed && !$0.wasCopied } }
+    var canRestore: Bool { !isProcessing && !isRestoring && restorableCount > 0 }
 
     var progress: Double {
         guard !jobs.isEmpty else { return 0 }
@@ -36,10 +39,11 @@ final class AppModel: ObservableObject {
 
     var summary: String {
         if jobs.isEmpty { return "No images yet" }
-        if isProcessing { return "\(completedCount) of \(jobs.count) renamed" }
+        let verb = copiedCount > 0 ? "copied" : "renamed"
+        if isProcessing { return "\(completedCount) of \(jobs.count) \(verb)" }
         if completedCount == 0, restoredCount > 0, failedCount == 0 { return "\(restoredCount) restored" }
-        if failedCount > 0 { return "\(completedCount) renamed • \(failedCount) failed" }
-        return "\(completedCount) image\(completedCount == 1 ? "" : "s") renamed"
+        if failedCount > 0 { return "\(completedCount) \(verb) • \(failedCount) failed" }
+        return "\(completedCount) image\(completedCount == 1 ? "" : "s") \(verb)"
     }
 
     func chooseImages() {
@@ -90,7 +94,7 @@ final class AppModel: ObservableObject {
     /// Puts every renamed file back to its original name.
     func restoreOriginalNames() {
         guard canRestore else { return }
-        let requests = jobs.filter { $0.state == .completed }.map {
+        let requests = jobs.filter { $0.state == .completed && !$0.wasCopied }.map {
             ImageRestoreRequest(id: $0.id, currentURL: $0.currentURL, originalName: $0.originalName)
         }
         isRestoring = true
@@ -140,10 +144,17 @@ final class AppModel: ObservableObject {
                 return ImageRenameRequest(id: id, sourceURL: job.sourceURL, originalName: job.originalName, score: score)
             }
 
+            // Read the Settings choice once per batch, on the main actor.
+            let copyScored = ScoreCopier.isEnabled
+            let copyLocation = ScoreCopier.location
+            let copyFolder = ScoreCopier.folder
+
             let results = await Task.detached(priority: .userInitiated) {
-                ImageRenamer.rename(requests)
+                copyScored
+                    ? ScoreCopier.copy(requests, location: copyLocation, folder: copyFolder)
+                    : ImageRenamer.rename(requests)
             }.value
-            applyRenameResults(results)
+            applyRenameResults(results, copied: copyScored)
         }
 
         batchTask = nil
@@ -171,13 +182,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func applyRenameResults(_ results: [ImageRenameResult]) {
+    private func applyRenameResults(_ results: [ImageRenameResult], copied: Bool) {
         for result in results {
             guard let index = jobs.firstIndex(where: { $0.id == result.id }) else { continue }
             if let destination = result.destinationURL {
                 jobs[index].currentURL = destination
+                jobs[index].wasCopied = copied
                 jobs[index].state = .completed
-                jobs[index].statusMessage = "Renamed"
+                jobs[index].statusMessage = copied ? "Copied" : "Renamed"
             } else {
                 jobs[index].state = .failed
                 jobs[index].statusMessage = "Rename failed"

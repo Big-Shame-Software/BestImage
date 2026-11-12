@@ -17,6 +17,8 @@ struct ImageJob: Identifiable, Sendable {
     var currentURL: URL
     var score: Float?
     var isUtility = false
+    /// True when the scored file is a copy made by `ScoreCopier`; the original was left alone and can't be restored.
+    var wasCopied = false
     var state: State = .queued
     var statusMessage = "Waiting"
     var errorMessage: String?

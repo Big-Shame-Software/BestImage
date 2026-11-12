@@ -7,6 +7,7 @@ All notable changes to BestImage are documented here. The format follows [Keep a
 ### Added
 - Settings (BestImage > Settings…) for saved crops: save as PNG, optimized JPEG or PNG, or optimized PNG, and save next to the original or into a folder you choose.
 - The Image Optimizer, a Big Shame Software gadget, makes the optimized crops. The About window credits it.
+- Settings option "Copy with score instead of renaming" (on by default): leaves each original untouched and saves a score-named copy, made with APFS copy-on-write cloning so it uses no extra space, next to the original or in a folder you choose.
 
 ### Changed
 - BestImage now needs macOS 27 and Xcode 27.

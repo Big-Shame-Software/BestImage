@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     @State private var isDropTargeted = false
+    @AppStorage(ScoreCopier.enabledKey) private var copiesScored = true
     @State private var section: Section = .score
 
     private enum Section: String, CaseIterable, Identifiable {
@@ -54,7 +55,9 @@ struct ContentView: View {
             }
             Text(isDropTargeted ? "Release to score and rename" : "Drop images here")
                 .font(.title2.weight(.semibold))
-            Text("Files are renamed in place. Sort by Name descending to see the best scores first.")
+            Text(copiesScored
+                ? "Each image is copied with its score, and the original stays as it is. Sort by Name descending to see the best scores first."
+                : "Files are renamed in place. Sort by Name descending to see the best scores first.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
