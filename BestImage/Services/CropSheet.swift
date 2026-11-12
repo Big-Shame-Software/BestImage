@@ -771,8 +771,13 @@ struct CropSheet: View {
                             .labelsHidden()
                             .help("Auto reads the corner pixels. If nothing trims, force White or Black.")
 
-                            Button(isSuggesting ? "Scanning…" : "Find Trims", action: findSuggestions)
-                                .disabled(source == nil || isSuggesting)
+                            HStack {
+                                Button(isSuggesting ? "Scanning…" : "Find Trims", action: findSuggestions)
+                                    .disabled(source == nil || isSuggesting)
+                                if isSuggesting {
+                                    Button("Stop") { trimWork?.cancel() }
+                                }
+                            }
 
                             ForEach(suggestions) { suggestion in
                                 Button { apply(suggestion) } label: { suggestionCard(suggestion) }
@@ -978,7 +983,10 @@ struct CropSheet: View {
                         for: url,
                         background: background,
                         magickPath: magickPath,
-                        workDirectory: workDirectory
+                        workDirectory: workDirectory,
+                        progress: { fuzz, index, total in
+                            Task { @MainActor in statusText = "Fuzz \(fuzz)% (\(index) of \(total))" }
+                        }
                     )
                 }
                 trimWork = work

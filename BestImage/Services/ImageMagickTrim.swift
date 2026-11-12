@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 // Ported from BorderTrim. Uses the ImageMagick `magick` CLI for fuzz-based border trimming.
 // Optional: when ImageMagick is missing, the crop sheet still works with Auto-Detect.
@@ -131,17 +132,20 @@ enum TrimBackground: String, CaseIterable, Identifiable {
 struct ImageMagickTrimmer {
     let magickPath: String
 
+    /// Keeps one magick run from taking more than this much memory. Larger work spills to disk instead.
+    static let resourceLimits = ["-limit", "memory", "512MiB", "-limit", "map", "1GiB"]
+
     /// `-trim` only removes pixels matching the corner color, so multi-layer borders need
     /// repeated passes. Returns the crop rect in the input image's pixel coordinates.
+    /// Working files go in `workDirectory` and are removed before returning.
     @discardableResult
-    func trim(inputURL: URL, outputURL: URL, fuzz: Int, background: TrimBackground = .auto, maxPasses: Int = 15) async throws -> CGRect {
-        let workingURL = outputURL.deletingLastPathComponent()
-            .appendingPathComponent("working-\(UUID().uuidString).png")
+    func trim(inputURL: URL, workDirectory: URL, fuzz: Int, background: TrimBackground = .auto, maxPasses: Int = 15) async throws -> CGRect {
+        let workingURL = workDirectory.appendingPathComponent("working-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: workingURL) }
 
         let trimArgs = ["-fuzz", "\(fuzz)%", "-format", "%@", "-write", "info:", "-trim", "+repage"]
 
-        var firstPass: [String] = [inputURL.path]
+        var firstPass: [String] = Self.resourceLimits + [inputURL.path]
         if background != .auto {
             firstPass += ["-bordercolor", background.rawValue.lowercased(), "-border", "1"]
         }
@@ -164,7 +168,7 @@ struct ImageMagickTrimmer {
         defer { try? FileManager.default.removeItem(at: passURL) }
         for _ in 1..<maxPasses {
             try Task.checkCancellation()
-            guard let passOut = try? await runCommand(magickPath, [workingURL.path] + trimArgs + [passURL.path]),
+            guard let passOut = try? await runCommand(magickPath, Self.resourceLimits + [workingURL.path] + trimArgs + [passURL.path]),
                   let passRect = Self.parseGeometry(passOut.stdout),
                   passRect.width >= 1, passRect.height >= 1
             else { break }
@@ -174,8 +178,6 @@ struct ImageMagickTrimmer {
             rect.size = passRect.size
             _ = try FileManager.default.replaceItemAt(workingURL, withItemAt: passURL)
         }
-
-        _ = try await runCommand(magickPath, [workingURL.path, outputURL.path])
         return rect
     }
 
@@ -218,12 +220,19 @@ struct TrimSuggestion: Identifiable, Sendable {
 enum TrimSuggester {
     static let fuzzLevels = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30]
 
+    /// The scan works on a copy whose long side is at most this many pixels; the rects are scaled back up.
+    static let scanLongSide = 2000
+
+    /// Where a progress line like "Fuzz 6% (5 of 14)" is reported, one call per fuzz level.
+    typealias Progress = @Sendable (_ fuzz: Int, _ index: Int, _ total: Int) -> Void
+
     /// Runs the fuzz scan and keeps one suggestion per distinct crop size.
     static func suggestions(
         for source: URL,
         background: TrimBackground,
         magickPath: String,
-        workDirectory: URL
+        workDirectory: URL,
+        progress: Progress? = nil
     ) async throws -> [TrimSuggestion] {
         guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
@@ -235,28 +244,32 @@ enum TrimSuggester {
             ])
         }
         let original = CGSize(width: width, height: height)
+
+        // Scan a small copy: fuzz trimming is the same shape at 2000 px as at 14000, and about a hundred times faster.
+        let scan = try scanCopy(of: imageSource, source: source, original: original, in: workDirectory)
+        defer { if scan.isCopy { try? FileManager.default.removeItem(at: scan.url) } }
+        let scanSize = scan.size
+
         let trimmer = ImageMagickTrimmer(magickPath: magickPath)
         var kept: [TrimSuggestion] = []
         let run = Diagnostics.nextRunID()
-        Diagnostics.log(Diagnostics.trim, "trim scan run \(run) started, \(Int(width))×\(Int(height)), \(fuzzLevels.count) fuzz levels")
+        Diagnostics.log(Diagnostics.trim, "trim scan run \(run) started, \(Int(width))×\(Int(height)), scanning \(Int(scanSize.width))×\(Int(scanSize.height)), \(fuzzLevels.count) fuzz levels")
 
-        for fuzz in fuzzLevels {
-            let outputURL = workDirectory.appendingPathComponent("fuzz-\(fuzz).png")
+        for (index, fuzz) in fuzzLevels.enumerated() {
             try Task.checkCancellation()
-            let rect: CGRect?
+            progress?(fuzz, index + 1, fuzzLevels.count)
+            let scaledRect: CGRect?
             do {
-                rect = try await Diagnostics.stepAsync("trim fuzz", Diagnostics.trim, "fuzz \(fuzz), run \(run)") {
-                    try await trimmer.trim(inputURL: source, outputURL: outputURL, fuzz: fuzz, background: background)
+                scaledRect = try await Diagnostics.stepAsync("trim fuzz", Diagnostics.trim, "fuzz \(fuzz), run \(run)") {
+                    try await trimmer.trim(inputURL: scan.url, workDirectory: workDirectory, fuzz: fuzz, background: background)
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                rect = nil
+                scaledRect = nil
             }
-            guard let rect else {
-                continue
-            }
-            try? FileManager.default.removeItem(at: outputURL)
+            guard let scaledRect else { continue }
+            let rect = scaleUp(scaledRect, from: scanSize, to: original)
 
             // Two results are the same crop when both sides are within 1% (min 2px).
             let tolerance = CGSize(width: max(2, original.width * 0.01), height: max(2, original.height * 0.01))
@@ -267,5 +280,60 @@ enum TrimSuggester {
             kept.append(TrimSuggestion(fuzz: fuzz, cropRect: rect, originalSize: original))
         }
         return kept
+    }
+
+    /// A rect found on the scan copy, in the full-size image's pixels: scaled, rounded outward to whole pixels and
+    /// kept inside the image.
+    static func scaleUp(_ rect: CGRect, from scanSize: CGSize, to original: CGSize) -> CGRect {
+        guard scanSize.width > 0, scanSize.height > 0, scanSize != original else { return rect }
+        let sx = original.width / scanSize.width
+        let sy = original.height / scanSize.height
+        let minX = max(0, (rect.minX * sx).rounded(.down))
+        let minY = max(0, (rect.minY * sy).rounded(.down))
+        let maxX = min(original.width, (rect.maxX * sx).rounded(.up))
+        let maxY = min(original.height, (rect.maxY * sy).rounded(.up))
+        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+    }
+
+    /// The size of the scan copy: the original if it already fits, else scaled so the long side is `scanLongSide`.
+    static func scanSize(for original: CGSize) -> CGSize {
+        let longSide = max(original.width, original.height)
+        guard longSide > CGFloat(scanLongSide) else { return original }
+        let factor = CGFloat(scanLongSide) / longSide
+        return CGSize(width: max(1, (original.width * factor).rounded()), height: max(1, (original.height * factor).rounded()))
+    }
+
+    private struct ScanCopy {
+        let url: URL
+        let size: CGSize
+        let isCopy: Bool
+    }
+
+    /// The file to scan: the original when it is already small, else a downsampled PNG in `directory`.
+    private static func scanCopy(of imageSource: CGImageSource, source: URL, original: CGSize, in directory: URL) throws -> ScanCopy {
+        let target = scanSize(for: original)
+        guard target != original else {
+            // Small enough to scan as it is.
+            return ScanCopy(url: source, size: original, isCopy: false)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: scanLongSide,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options as CFDictionary) else {
+            throw NSError(domain: "BestImage", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not make a smaller copy to scan.",
+            ])
+        }
+        let url = directory.appendingPathComponent("scan-\(UUID().uuidString).png")
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "BestImage", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not save the scan copy."])
+        }
+        CGImageDestinationAddImage(destination, thumbnail, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "BestImage", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not save the scan copy."])
+        }
+        return ScanCopy(url: url, size: CGSize(width: thumbnail.width, height: thumbnail.height), isCopy: true)
     }
 }
