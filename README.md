@@ -42,7 +42,8 @@ Apple put a model in Vision that will tell you, on a scale from -1 to 1, how goo
 1. Click **Crop** in the switch at the top of the window.
 2. Drop image files into the window, or click **Choose Images…**.
 3. Click **Crop…** next to an image.
-4. Adjust the crop, then click **Save Copy** (or **Save N Copies** when splitting). The new image is added to the list.
+4. Adjust the crop. Use the edge controls, or click a pixel in one of the **Edges** previews to move that edge onto it. Clicking a pixel keeps it in the crop.
+5. Click **Save Copy** (or **Save N Copies** when splitting). The new image is added to the list.
 
 ### Filename format
 

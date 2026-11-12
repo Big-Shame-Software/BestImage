@@ -73,8 +73,15 @@ struct CropSheet: View {
     /// Boxes for split mode, in image pixels. `cropRect` mirrors the selected box.
     @State private var boxes: [CGRect] = []
     @State private var selectedBox = 0
+    /// The edge preview under the cursor, if any: the edges it would move and the pixel it would move them to.
+    @State private var hoveredPixel: LoupeHover?
 
     private typealias Side = ManualInsets.Side
+
+    private struct LoupeHover: Equatable {
+        var sides: [Side]
+        var pixel: ImagePixel
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -356,16 +363,17 @@ struct CropSheet: View {
 
     /// Average color of the 1px line just inside `side` of the crop, composited over the
     /// backdrop, so it matches what is on screen.
-    private func edgeReading(_ side: Side) -> (r: Int, g: Int, b: Int)? {
+    /// The colour along an edge, or along the row or column `index` when given (a hover before a click).
+    private func edgeReading(_ side: Side, at index: Int? = nil) -> (r: Int, g: Int, b: Int)? {
         guard let source else { return nil }
         let image = showCutout ? (preview ?? source) : source
         let rect = cropRect.integral
         let line: CGRect
         switch side {
-        case .top: line = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 1)
-        case .bottom: line = CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1)
-        case .left: line = CGRect(x: rect.minX, y: rect.minY, width: 1, height: rect.height)
-        case .right: line = CGRect(x: rect.maxX - 1, y: rect.minY, width: 1, height: rect.height)
+        case .top: line = CGRect(x: rect.minX, y: CGFloat(index ?? Int(rect.minY)), width: rect.width, height: 1)
+        case .bottom: line = CGRect(x: rect.minX, y: CGFloat(index ?? Int(rect.maxY) - 1), width: rect.width, height: 1)
+        case .left: line = CGRect(x: CGFloat(index ?? Int(rect.minX)), y: rect.minY, width: 1, height: rect.height)
+        case .right: line = CGRect(x: CGFloat(index ?? Int(rect.maxX) - 1), y: rect.minY, width: 1, height: rect.height)
         }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let clipped = line.intersection(bounds).integral
@@ -424,15 +432,16 @@ struct CropSheet: View {
             : "Nearest named: \(nearest.name) (off by \(Int(nearest.distance.rounded())))"
     }
 
-    private func edgeMeter(_ side: Side) -> some View {
-        let reading = edgeReading(side)
+    private func edgeMeter(_ side: Side, at index: Int? = nil) -> some View {
+        let reading = edgeReading(side, at: index)
         return HStack(spacing: 10) {
             RoundedRectangle(cornerRadius: 6)
                 .fill(reading.map { Color(red: Double($0.r) / 255, green: Double($0.g) / 255, blue: Double($0.b) / 255) } ?? Color.clear)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.5), lineWidth: 1))
                 .frame(width: 46, height: 32)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(side.label) edge")
+                Text(index.map { "\(side.label) edge -> \(side == .top || side == .bottom ? "row" : "column") \($0)" }
+                     ?? "\(side.label) edge")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let reading {
@@ -713,7 +722,12 @@ struct CropSheet: View {
 
                 GroupBox("Edges") {
                     VStack(alignment: .leading, spacing: 10) {
-                        if let lastEdge {
+                        if let hovered = hoveredPixel {
+                            // While the cursor is over an edge preview: the row or column a click would move the edge to.
+                            ForEach(hovered.sides, id: \.self) { side in
+                                edgeMeter(side, at: side == .top || side == .bottom ? hovered.pixel.y : hovered.pixel.x)
+                            }
+                        } else if let lastEdge {
                             edgeMeter(lastEdge)
                         } else {
                             Text("Adjust an edge to read its color.")
@@ -782,22 +796,48 @@ struct CropSheet: View {
     /// White behind the cutout, so semi-transparent edges show as a shadow against white.
     private var loupeBackdrop: Color { showCutout ? backdrop.color : .black }
 
+    /// One edge preview, wired to move the edges in `sides`.
+    private func loupe(_ title: String, _ sides: [Side], at corner: CGPoint, image: CGImage) -> some View {
+        CornerLoupeView(
+            title: title,
+            image: image,
+            corner: corner,
+            zoom: loupeZoom,
+            backdrop: loupeBackdrop,
+            sides: sides,
+            onHover: { pixel in
+                let next = pixel.map { LoupeHover(sides: sides, pixel: $0) }
+                if next != hoveredPixel { hoveredPixel = next }
+            },
+            onClick: { pixel in clickEdges(sides, at: pixel) }
+        )
+    }
+
+    /// Moves each edge in `sides` onto the clicked pixel, through the same path as the edge controls.
+    private func clickEdges(_ sides: [Side], at pixel: ImagePixel) {
+        guard let source else { return }
+        let size = CGSize(width: source.width, height: source.height)
+        for side in sides {
+            setInset(side, to: LoupeClick.inset(for: side, pixel: pixel, imageSize: size))
+        }
+    }
+
     private func loupeGrid(image: CGImage, rect: CGRect) -> some View {
         Grid(horizontalSpacing: 6, verticalSpacing: 6) {
             GridRow {
-                CornerLoupeView(title: "Top Left", image: image, corner: CGPoint(x: rect.minX, y: rect.minY), zoom: loupeZoom, backdrop: loupeBackdrop)
-                CornerLoupeView(title: "Top", image: image, corner: CGPoint(x: rect.midX, y: rect.minY), zoom: loupeZoom, backdrop: loupeBackdrop)
-                CornerLoupeView(title: "Top Right", image: image, corner: CGPoint(x: rect.maxX, y: rect.minY), zoom: loupeZoom, backdrop: loupeBackdrop)
+                loupe("Top Left", [.top, .left], at: CGPoint(x: rect.minX, y: rect.minY), image: image)
+                loupe("Top", [.top], at: CGPoint(x: rect.midX, y: rect.minY), image: image)
+                loupe("Top Right", [.top, .right], at: CGPoint(x: rect.maxX, y: rect.minY), image: image)
             }
             GridRow {
-                CornerLoupeView(title: "Left", image: image, corner: CGPoint(x: rect.minX, y: rect.midY), zoom: loupeZoom, backdrop: loupeBackdrop)
+                loupe("Left", [.left], at: CGPoint(x: rect.minX, y: rect.midY), image: image)
                 Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
-                CornerLoupeView(title: "Right", image: image, corner: CGPoint(x: rect.maxX, y: rect.midY), zoom: loupeZoom, backdrop: loupeBackdrop)
+                loupe("Right", [.right], at: CGPoint(x: rect.maxX, y: rect.midY), image: image)
             }
             GridRow {
-                CornerLoupeView(title: "Bottom Left", image: image, corner: CGPoint(x: rect.minX, y: rect.maxY), zoom: loupeZoom, backdrop: loupeBackdrop)
-                CornerLoupeView(title: "Bottom", image: image, corner: CGPoint(x: rect.midX, y: rect.maxY), zoom: loupeZoom, backdrop: loupeBackdrop)
-                CornerLoupeView(title: "Bottom Right", image: image, corner: CGPoint(x: rect.maxX, y: rect.maxY), zoom: loupeZoom, backdrop: loupeBackdrop)
+                loupe("Bottom Left", [.bottom, .left], at: CGPoint(x: rect.minX, y: rect.maxY), image: image)
+                loupe("Bottom", [.bottom], at: CGPoint(x: rect.midX, y: rect.maxY), image: image)
+                loupe("Bottom Right", [.bottom, .right], at: CGPoint(x: rect.maxX, y: rect.maxY), image: image)
             }
         }
     }
@@ -910,12 +950,21 @@ struct CropSheet: View {
 
 /// Magnified patch of the image centered on one crop corner, with a crosshair on the
 /// exact edge pixel. Ported from BorderTrim.
+/// One edge preview: a zoomed patch of the image centred on the crop line (the red crosshair). Hovering shows the
+/// pixel under the cursor and clicking moves the edges in `sides` onto it. An edge pane moves one edge; a corner
+/// pane moves both of its edges.
 struct CornerLoupeView: View {
     let title: String
     let image: CGImage
     let corner: CGPoint
     let zoom: CGFloat
     var backdrop: Color = .black
+    var sides: [ManualInsets.Side] = []
+    /// The pixel under the cursor, or nil when the cursor leaves the pane or is off the image.
+    var onHover: (ImagePixel?) -> Void = { _ in }
+    var onClick: (ImagePixel) -> Void = { _ in }
+
+    @State private var hoverPoint: CGPoint?
 
     private let paneHeight: CGFloat = 86
 
@@ -925,8 +974,9 @@ struct CornerLoupeView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             GeometryReader { proxy in
+                let paneSize = proxy.size
                 ZStack {
-                    if let patch = makePatch(paneSize: proxy.size) {
+                    if let patch = makePatch(paneSize: paneSize) {
                         Image(decorative: patch.image, scale: 1)
                             .resizable()
                             .interpolation(.none)
@@ -934,21 +984,77 @@ struct CornerLoupeView: View {
                                    height: CGFloat(patch.image.height) * zoom)
                             .offset(x: patch.offset.x, y: patch.offset.y)
                     }
+                    if let hoverPoint, let pixel = pixel(at: hoverPoint, paneSize: paneSize) {
+                        hoverHighlight(pixel, paneSize: paneSize)
+                    }
                     Path { p in
-                        p.move(to: CGPoint(x: proxy.size.width / 2, y: 0))
-                        p.addLine(to: CGPoint(x: proxy.size.width / 2, y: proxy.size.height))
-                        p.move(to: CGPoint(x: 0, y: proxy.size.height / 2))
-                        p.addLine(to: CGPoint(x: proxy.size.width, y: proxy.size.height / 2))
+                        p.move(to: CGPoint(x: paneSize.width / 2, y: 0))
+                        p.addLine(to: CGPoint(x: paneSize.width / 2, y: paneSize.height))
+                        p.move(to: CGPoint(x: 0, y: paneSize.height / 2))
+                        p.addLine(to: CGPoint(x: paneSize.width, y: paneSize.height / 2))
                     }
                     .stroke(Color.red.opacity(0.8), lineWidth: 1)
                 }
-                .frame(width: proxy.size.width, height: proxy.size.height)
+                .frame(width: paneSize.width, height: paneSize.height)
                 .clipped()
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let point):
+                        NSCursor.crosshair.set()
+                        hoverPoint = point
+                        onHover(pixel(at: point, paneSize: paneSize))
+                    case .ended:
+                        NSCursor.arrow.set()
+                        hoverPoint = nil
+                        onHover(nil)
+                    }
+                }
+                .gesture(SpatialTapGesture().onEnded { value in
+                    if let pixel = pixel(at: value.location, paneSize: paneSize) { onClick(pixel) }
+                })
+                .help(hoverPoint.flatMap { point in pixel(at: point, paneSize: paneSize) }.map(clickHelp) ?? "")
             }
             .frame(height: paneHeight)
             .background(backdrop)
             .clipShape(RoundedRectangle(cornerRadius: 6))
         }
+    }
+
+    /// The image pixel under `point`, or nil if it's outside the image.
+    private func pixel(at point: CGPoint, paneSize: CGSize) -> ImagePixel? {
+        let pixel = LoupeClick.pixel(at: point, paneSize: paneSize, zoom: zoom, edge: corner)
+        guard pixel.x >= 0, pixel.y >= 0, pixel.x < image.width, pixel.y < image.height else { return nil }
+        return pixel
+    }
+
+    /// A thin band over the row (for top and bottom) or column (for left and right) under the cursor.
+    @ViewBuilder
+    private func hoverHighlight(_ pixel: ImagePixel, paneSize: CGSize) -> some View {
+        if sides.contains(.top) || sides.contains(.bottom) {
+            Rectangle()
+                .fill(Color.yellow.opacity(0.35))
+                .frame(width: paneSize.width, height: zoom)
+                .position(x: paneSize.width / 2,
+                          y: paneSize.height / 2 + (CGFloat(pixel.y) + 0.5 - corner.y) * zoom)
+        }
+        if sides.contains(.left) || sides.contains(.right) {
+            Rectangle()
+                .fill(Color.yellow.opacity(0.35))
+                .frame(width: zoom, height: paneSize.height)
+                .position(x: paneSize.width / 2 + (CGFloat(pixel.x) + 0.5 - corner.x) * zoom,
+                          y: paneSize.height / 2)
+        }
+    }
+
+    /// "Click to move the top edge to row 412", or both edges of a corner.
+    private func clickHelp(_ pixel: ImagePixel) -> String {
+        let names = sides.map { $0.label.lowercased() }.joined(separator: " and ")
+        let edge = sides.count == 1 ? "edge" : "edges"
+        var targets: [String] = []
+        if sides.contains(.top) || sides.contains(.bottom) { targets.append("row \(pixel.y)") }
+        if sides.contains(.left) || sides.contains(.right) { targets.append("column \(pixel.x)") }
+        return "Click to move the \(names) \(edge) to \(targets.joined(separator: " and "))"
     }
 
     private func makePatch(paneSize: CGSize) -> (image: CGImage, offset: CGPoint)? {

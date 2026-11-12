@@ -83,3 +83,36 @@ struct ManualInsets: Equatable {
         min(minimumSize, max(1, dimension))
     }
 }
+
+/// An image pixel, counted from the top-left: column `x`, row `y`.
+struct ImagePixel: Equatable {
+    var x: Int
+    var y: Int
+}
+
+/// Clicks in an edge preview. The preview's crosshair, at its centre, is the crop line at `edge`, and each point
+/// on screen is `1 / zoom` of an image pixel from it.
+enum LoupeClick {
+    /// The image pixel under `point`, for a preview of `paneSize` zoomed by `zoom` whose centre shows `edge`.
+    static func pixel(at point: CGPoint, paneSize: CGSize, zoom: CGFloat, edge: CGPoint) -> ImagePixel {
+        ImagePixel(
+            x: wholePixel(edge.x + (point.x - paneSize.width / 2) / zoom),
+            y: wholePixel(edge.y + (point.y - paneSize.height / 2) / zoom)
+        )
+    }
+
+    /// The inset `side` gets when the clicked pixel is the outermost one kept. Top and left take the pixel's row
+    /// or column; bottom and right count back from the far edge, so the clicked pixel stays in the crop.
+    static func inset(for side: ManualInsets.Side, pixel: ImagePixel, imageSize: CGSize) -> Int {
+        switch side {
+        case .top: pixel.y
+        case .left: pixel.x
+        case .bottom: Int(imageSize.height) - pixel.y - 1
+        case .right: Int(imageSize.width) - pixel.x - 1
+        }
+    }
+
+    private static func wholePixel(_ value: CGFloat) -> Int {
+        Int(max(-1e9, min(1e9, floor(value))))
+    }
+}
