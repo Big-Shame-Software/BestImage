@@ -13,6 +13,12 @@ All notable changes to BestImage are documented here. The format follows [Keep a
 ### Changed
 - BestImage now needs macOS 27 and Xcode 27.
 
+### Fixed
+- The crop window no longer freezes while it builds the cutout preview, and moving the shadow slider cancels the previous analysis instead of starting another on top of it.
+- The crop window uses far less memory on large images (about 1.9 GB at 150 megapixels, where the same slider moves could reach 6.5 GB).
+- Find Trims now scans a reduced copy, so it takes about a minute on a 50-megapixel image instead of a quarter of an hour. It shows progress, has a Stop button, and stops its ImageMagick runs when you close the window.
+- Find Trims could hang forever if ImageMagick wrote a lot of output to stderr.
+
 ## [1.2.0] - 2026-11-11
 
 ### Added
