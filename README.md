@@ -8,34 +8,36 @@
 
 BestImage is a native macOS drag-and-drop utility that sorts image files by Apple Vision's image-aesthetics score.
 
-Apple put a model in Vision that will tell you, on a scale from -1 to 1, how good it thinks a picture looks. BestImage asks it about every image you drop in and writes the answer into the filename, so Finder can do the sorting. I should mention two things up front: it renames your original files, and it's source only, so you'll need macOS 27 and Xcode 27 to build it. The scores are Apple's opinion. We wouldn't dare have one.
+Apple put a model in Vision that will tell you, on a scale from -1 to 1, how good it thinks a picture looks. BestImage asks it about every image you drop in and writes the answer into a copy's filename, so Finder can do the sorting. It saves a scored copy and leaves your originals alone, unless you ask it to rename them instead. I should mention up front that it's source only, so you'll need macOS 27 and Xcode 27 to build it. The scores are Apple's opinion. We wouldn't dare have one.
 
 ## What it does
 
 - Scores each image on your Mac with Apple Vision. Nothing is uploaded.
-- Renames the original file so that sorting by name puts the highest scores first.
+- Saves a copy of each image with its score at the front of the name, so sorting by name puts the highest scores first. Copies go next to the original or into a folder you choose in Settings. On the same APFS volume they're clones, which take no extra space until one is edited; on another disk, or one that isn't APFS, it makes an ordinary copy.
+- Or renames the originals instead, if you turn off **Copy with score instead of renaming** in Settings.
 - Re-scoring an image it already renamed replaces the old prefix instead of adding another.
-- Puts the original names back with one click.
+- Puts the original names back with one click, when it renamed them.
 - Crops images in a separate **Crop** section, which never scores or renames anything:
   - Auto-Detect fits the crop to the subject on a white or transparent background.
   - Cut out background removes a white or transparent background and its drop shadow.
   - Split into separate images saves each item on a sheet, such as several posters in one scan, as its own image.
   - Find Trims suggests border trims using ImageMagick, if it's installed.
+  - Saves crops as PNG or as an optimized JPEG or PNG, next to the original or in a folder you choose in Settings.
 
 ## What it doesn't do yet
 
-- It renames files in place. It doesn't copy them first.
-- **Restore Original Names** only works while the files are still listed in the window. After that, each original name is still in its filename, after the `__`.
-- Scoring doesn't move, delete or edit the pictures themselves. Cropping saves new PNG files next to the original (`-crop`, `-cutout`, numbered when split) and leaves the original alone.
+- With copying turned off, it renames files in place and doesn't copy them first.
+- **Restore Original Names** only applies to renamed files, and only while they're still listed in the window. After that, each original name is still in its filename, after the `__`.
+- Scoring doesn't move, delete or edit the pictures themselves. Cropping saves new files (`-crop`, `-cutout`, numbered when split) next to the original or in the folder set in Settings, and never replaces an existing file or changes the original.
 - Find Trims doesn't work without ImageMagick.
 - The score is Vision's single number. It knows nothing about who's in the photo or why you kept it.
 
 ## Use
 
 1. Drop image files into the window, or click **Choose Images**.
-2. BestImage scores each image and renames it in place.
+2. BestImage scores each image and saves a scored copy next to it, or in the folder set in Settings.
 3. In Finder, sort by **Name** descending. The highest scores come first.
-4. To undo, click **Restore Original Names** while the files are still listed in the window.
+4. To rename the originals instead, choose **BestImage > Settings…** and turn off **Copy with score instead of renaming**. **Restore Original Names** then undoes renames while the files are still listed.
 
 ### Crop
 
