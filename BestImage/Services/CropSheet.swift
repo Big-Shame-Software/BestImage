@@ -64,6 +64,8 @@ struct CropSheet: View {
     @State private var trimWork: Task<[TrimSuggestion], Error>?
     /// Counts cutout preview requests; a finished preview is used only if it is still the newest.
     @State private var previewGeneration = 0
+    /// The `maskVersion` the current `preview` was built from; saving reuses the preview only while it still matches.
+    @State private var previewMaskVersion = -1
     @State private var isUpdatingPreview = false
     /// Identifies this crop window in the debug log.
     @State private var windowID = Diagnostics.nextRunID()
@@ -587,7 +589,6 @@ struct CropSheet: View {
     private func saveAll() {
         guard let analysis, let source, !boxes.isEmpty else { return }
         let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
-        let base = showCutout ? (analysis.cutout(from: source, overrides: brushMask.snapshot) ?? source) : source
         // Next to the original, or the folder chosen in Settings.
         let directory: URL
         do {
@@ -599,13 +600,8 @@ struct CropSheet: View {
         let stem = URL(fileURLWithPath: job.originalName).deletingPathExtension().lastPathComponent
             + (showCutout ? "-cutout" : "-crop")
 
-        var outputs: [(image: CGImage, stem: String)] = []
-        for (index, box) in boxes.enumerated() {
-            let rect = box.integral.intersection(bounds)
-            guard rect.width >= 1, rect.height >= 1, let cropped = base.cropping(to: rect) else { continue }
-            outputs.append((cropped, "\(stem)-\(index + 1)"))
-        }
-        guard !outputs.isEmpty else {
+        let rects = boxes.map { $0.integral.intersection(bounds) }.enumerated().filter { $0.element.width >= 1 && $0.element.height >= 1 }
+        guard !rects.isEmpty else {
             errorText = "No box has a valid area."
             return
         }
@@ -614,18 +610,27 @@ struct CropSheet: View {
         let format = CropWriter.format
         isWorking = true
         errorText = nil
-        statusText = format.optimizes ? "Optimizing \(outputs.count) images…" : "Saving \(outputs.count) images…"
-        let toWrite = outputs
+        statusText = "Saving…"
+        let makeBase = saveBase(analysis: analysis, source: source)
         Task {
+            let base = await makeBase()
+            var outputs: [(image: CGImage, stem: String)] = []
+            for (index, rect) in rects {
+                if let cropped = base.cropping(to: rect) { outputs.append((cropped, "\(stem)-\(index + 1)")) }
+            }
+            let toWrite = outputs
+            statusText = format.optimizes ? "Optimizing \(toWrite.count) images…" : "Saving \(toWrite.count) images…"
             let written = await Task.detached(priority: .userInitiated) {
-                CropWriter.write(toWrite, into: directory, format: format).compactMap { $0 }
+                Diagnostics.step("save write", Diagnostics.ui, "\(toWrite.count) images") {
+                    CropWriter.write(toWrite, into: directory, format: format).compactMap { $0 }
+                }
             }.value
             isWorking = false
             for url in written { onSaved(url) }
-            if written.count == toWrite.count {
+            if !toWrite.isEmpty, written.count == toWrite.count {
                 close()
             } else {
-                errorText = "Saved \(written.count) of \(toWrite.count) images."
+                errorText = "Saved \(written.count) of \(rects.count) images."
             }
         }
     }
@@ -640,6 +645,7 @@ struct CropSheet: View {
         previewGeneration += 1
         let generation = previewGeneration
         let snapshot = brushMask.snapshot
+        let builtAt = maskVersion
         isUpdatingPreview = true
         Task {
             let image = await Task.detached(priority: .userInitiated) {
@@ -649,7 +655,27 @@ struct CropSheet: View {
             }.value
             guard generation == previewGeneration else { return }
             preview = image
+            previewMaskVersion = builtAt
             isUpdatingPreview = false
+        }
+    }
+
+    /// The image to crop for saving: the cutout when "Cut out background" is on, else the source. Reuses the preview
+    /// when it is the latest one and the brush hasn't changed since; otherwise builds the cutout on a background
+    /// thread. Never runs the per-pixel work on the main thread.
+    private func saveBase(analysis: CutoutDetector.Analysis, source: CGImage) -> () async -> CGImage {
+        guard showCutout else { return { source } }
+        if !isUpdatingPreview, previewMaskVersion == maskVersion, let preview {
+            Diagnostics.log(Diagnostics.ui, "save: reusing the preview")
+            return { preview }
+        }
+        let snapshot = brushMask.snapshot
+        return {
+            await Task.detached(priority: .userInitiated) {
+                Diagnostics.step("save cutout", Diagnostics.ui, "\(analysis.width)×\(analysis.height)") {
+                    analysis.cutout(from: source, overrides: snapshot) ?? source
+                }
+            }.value
         }
     }
 
@@ -708,12 +734,6 @@ struct CropSheet: View {
             return
         }
 
-        let base = showCutout ? (analysis.cutout(from: source, overrides: brushMask.snapshot) ?? source) : source
-        guard let cropped = base.cropping(to: rect) else {
-            errorText = "Could not crop this image."
-            return
-        }
-
         // Next to the original, or the folder chosen in Settings.
         let directory: URL
         do {
@@ -729,10 +749,20 @@ struct CropSheet: View {
         let format = CropWriter.format
         isWorking = true
         errorText = nil
-        statusText = format.optimizes ? "Optimizing…" : "Saving…"
+        statusText = "Saving…"
+        let makeBase = saveBase(analysis: analysis, source: source)
         Task {
+            let base = await makeBase()
+            guard let cropped = base.cropping(to: rect) else {
+                isWorking = false
+                errorText = "Could not crop this image."
+                return
+            }
+            statusText = format.optimizes ? "Optimizing…" : "Saving…"
             let written = await Task.detached(priority: .userInitiated) {
-                CropWriter.write([(cropped, stem)], into: directory, format: format).first ?? nil
+                Diagnostics.step("save write", Diagnostics.ui, "1 image") {
+                    CropWriter.write([(cropped, stem)], into: directory, format: format).first ?? nil
+                }
             }.value
             isWorking = false
             if let destination = written {
