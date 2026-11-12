@@ -8,6 +8,9 @@ import Foundation
 /// through other background-like pixels. That keeps white areas enclosed by the subject
 /// (eyes, highlights, a white dress) and stops soft gray drop shadows from being treated as
 /// part of the subject, which is what usually makes cutouts look dirty.
+///
+/// Memory: the analysis keeps one byte per pixel (`flags`), and reads the image in strips of rows, so it never holds
+/// a second full-size copy of the pixels. The cutout is drawn from the source image when it is needed.
 enum CutoutDetector {
     enum Background: Sendable {
         case transparent
@@ -15,34 +18,101 @@ enum CutoutDetector {
         case none
     }
 
+    /// One byte per pixel, packed.
+    enum Flag {
+        /// Neutral and at least shadow-bright: the flood may pass through it.
+        static let canFlood: UInt8 = 1
+        /// Neutral and bright enough to start the flood from the image edge.
+        static let isSeed: UInt8 = 2
+        /// The automatic pass decided the pixel is background or shadow.
+        static let removed: UInt8 = 4
+        /// Alpha above 0: there is something to show.
+        static let visible: UInt8 = 8
+        /// Alpha below 128: counts as transparent when describing the border.
+        static let lowAlpha: UInt8 = 16
+    }
+
     struct Analysis: Sendable {
+        /// The size of the analysed image.
         let width: Int
         let height: Int
-        /// Tight pixel bounds of the subject, origin at the top-left like `CGImage`.
+        /// Tight pixel bounds of the subject, in the image's pixels, origin at the top-left like `CGImage`.
         let subjectBounds: CGRect
         let background: Background
-        /// Premultiplied RGBA of the original image.
-        let source: [UInt8]
-        /// True where the automatic pass decided the pixel is background or shadow.
-        let removed: [Bool]
+        /// The size of the grid `flags` covers. Smaller than the image for very large images, which are analysed
+        /// at reduced size; the mask is scaled back up when the cutout is drawn.
+        let maskWidth: Int
+        let maskHeight: Int
+        /// One byte per mask pixel; see `Flag`.
+        let flags: [UInt8]
 
-        /// Renders the image with background made transparent. `overrides` holds one byte per
-        /// pixel: 0 = automatic, 1 = keep (restored with the brush), 2 = remove (erased).
-        func cutout(overrides: [UInt8]) -> CGImage? {
-            var bytes = source
-            for index in 0..<(width * height) {
-                // Cancelled (a newer preview was requested, or the window closed): stop early.
-                if index & 0xFFFFF == 0, Task.isCancelled { return nil }
-                let override = overrides.isEmpty ? 0 : overrides[index]
-                let isRemoved = override == 2 || (override == 0 && removed[index])
-                guard isRemoved else { continue }
-                let o = index * 4
-                bytes[o] = 0
-                bytes[o + 1] = 0
-                bytes[o + 2] = 0
-                bytes[o + 3] = 0
+        /// Whether the image pixel at (x, y) was removed by the automatic pass.
+        func isRemoved(x: Int, y: Int) -> Bool {
+            let mx = maskWidth == width ? x : x * maskWidth / width
+            let my = maskHeight == height ? y : y * maskHeight / height
+            return flags[my * maskWidth + mx] & Flag.removed != 0
+        }
+
+        /// Renders `image` (the one that was analysed) with background made transparent. `overrides` holds one byte
+        /// per pixel: 0 = automatic, 1 = keep (restored with the brush), 2 = remove (erased).
+        /// Returns nil if the task is cancelled part way.
+        func cutout(from image: CGImage, overrides: [UInt8]) -> CGImage? {
+            guard image.width == width, image.height == height else { return nil }
+            let byteCount = width * height * 4
+            guard let buffer = calloc(byteCount, 1) else { return nil }
+            guard let context = CGContext(
+                data: buffer,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                free(buffer)
+                return nil
             }
-            return CutoutDetector.makeImage(from: bytes, width: width, height: height)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            let bytes = buffer.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                // Cancelled (a newer preview was requested, or the window closed): stop early.
+                if y & 0x3F == 0, Task.isCancelled {
+                    free(buffer)
+                    return nil
+                }
+                for x in 0..<width {
+                    let index = y * width + x
+                    let override = overrides.isEmpty ? 0 : overrides[index]
+                    guard override == 2 || (override == 0 && isRemoved(x: x, y: y)) else { continue }
+                    let o = index * 4
+                    bytes[o] = 0
+                    bytes[o + 1] = 0
+                    bytes[o + 2] = 0
+                    bytes[o + 3] = 0
+                }
+            }
+
+            // The provider owns the buffer and frees it when the image goes away: no second copy.
+            guard let provider = CGDataProvider(dataInfo: nil, data: buffer, size: byteCount, releaseData: { _, data, _ in
+                free(UnsafeMutableRawPointer(mutating: data))
+            }) else {
+                free(buffer)
+                return nil
+            }
+            return CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
         }
     }
 
@@ -55,69 +125,100 @@ enum CutoutDetector {
     private static let seedLevel = 238
     /// Max channel spread for a pixel to count as neutral (white, gray or black, not colored).
     private static let maxNeutralChroma = 24
+    /// Rows read from the image at a time.
+    private static let stripRows = 256
+    /// Images with more pixels than this are analysed at reduced size, so the analysis stays small.
+    static let maxAnalysisPixels = 50_000_000
 
-    static func analyze(_ image: CGImage, shadowLevel: Int = defaultShadowLevel) -> Analysis? {
+    /// The grid the analysis runs on: the image itself, or a reduced copy of it above `maxAnalysisPixels`.
+    static func maskSize(width: Int, height: Int, maxPixels: Int = maxAnalysisPixels) -> (width: Int, height: Int) {
+        let pixels = width * height
+        guard pixels > maxPixels else { return (width, height) }
+        let factor = (Double(maxPixels) / Double(pixels)).squareRoot()
+        return (max(1, Int(Double(width) * factor)), max(1, Int(Double(height) * factor)))
+    }
+
+    /// Returns nil if the image can't be read, or if the calling task is cancelled part way.
+    static func analyze(_ image: CGImage, shadowLevel: Int = defaultShadowLevel, maxPixels: Int = maxAnalysisPixels) -> Analysis? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
-        let count = width * height
+        // Work on a reduced grid for very large images; the results are scaled back up at the end.
+        let mask = maskSize(width: width, height: height, maxPixels: maxPixels)
+        let maskWidth = mask.width
+        let maskHeight = mask.height
+        let count = maskWidth * maskHeight
 
-        // Premultiplied RGBA as it is stored in the image, so transparency is kept.
-        var rgba = [UInt8](repeating: 0, count: count * 4)
-        let drawn = rgba.withUnsafeMutableBytes { raw -> Bool in
-            guard let context = CGContext(
-                data: raw.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drawn, !Task.isCancelled else { return nil }
+        // Classify every pixel as it looks when composited over white, so transparent pixels count as background.
+        // The image is read in strips of rows, premultiplied RGBA as it is stored in the image so transparency is
+        // kept, and only the packed flags are kept.
+        var flags = [UInt8](repeating: 0, count: count)
+        var strip = [UInt8](repeating: 0, count: maskWidth * min(stripRows, maskHeight) * 4)
+        var firstRow = 0
+        while firstRow < maskHeight {
+            if Task.isCancelled { return nil }
+            let rows = min(stripRows, maskHeight - firstRow)
+            let drawn = strip.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                memset(base, 0, maskWidth * rows * 4)
+                guard let context = CGContext(
+                    data: base,
+                    width: maskWidth,
+                    height: rows,
+                    bitsPerComponent: 8,
+                    bytesPerRow: maskWidth * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return false }
+                context.interpolationQuality = .medium
+                // Scale the image to the mask grid and shift it so rows firstRow..<firstRow + rows land in this strip.
+                context.draw(image, in: CGRect(x: 0, y: -(maskHeight - firstRow - rows), width: maskWidth, height: maskHeight))
+                return true
+            }
+            guard drawn else { return nil }
 
-        // Classify every pixel as it looks when composited over white, so transparent pixels
-        // count as background.
-        var canFlood = [Bool](repeating: false, count: count)   // neutral and at least shadow-bright
-        var isSeed = [Bool](repeating: false, count: count)     // neutral and bright enough to start removal
-        for i in 0..<count {
-            if i & 0x3FFFF == 0, Task.isCancelled { return nil }
-            let o = i * 4
-            let alpha = Int(rgba[o + 3])
-            let whiteShowing = 255 - alpha
-            let r = Int(rgba[o]) + whiteShowing
-            let g = Int(rgba[o + 1]) + whiteShowing
-            let b = Int(rgba[o + 2]) + whiteShowing
-            let luminance = (r * 77 + g * 150 + b * 29) >> 8
-            let chroma = max(r, g, b) - min(r, g, b)
-            guard chroma <= maxNeutralChroma else { continue }
-            canFlood[i] = luminance >= shadowLevel
-            isSeed[i] = luminance >= seedLevel
+            for row in 0..<rows {
+                for x in 0..<maskWidth {
+                    let o = (row * maskWidth + x) * 4
+                    let alpha = Int(strip[o + 3])
+                    var flag: UInt8 = 0
+                    if alpha > 0 { flag |= Flag.visible }
+                    if alpha < 128 { flag |= Flag.lowAlpha }
+                    let whiteShowing = 255 - alpha
+                    let r = Int(strip[o]) + whiteShowing
+                    let g = Int(strip[o + 1]) + whiteShowing
+                    let b = Int(strip[o + 2]) + whiteShowing
+                    let luminance = (r * 77 + g * 150 + b * 29) >> 8
+                    let chroma = max(r, g, b) - min(r, g, b)
+                    if chroma <= maxNeutralChroma {
+                        if luminance >= shadowLevel { flag |= Flag.canFlood }
+                        if luminance >= seedLevel { flag |= Flag.isSeed }
+                    }
+                    flags[(firstRow + row) * maskWidth + x] = flag
+                }
+            }
+            firstRow += rows
         }
+        strip = []
 
         // Flood the background in from every edge pixel that is bright enough to be background.
-        var removed = [Bool](repeating: false, count: count)
         var queue = [Int32]()
-        queue.reserveCapacity(count / 16)
+        queue.reserveCapacity(1 << 16)
 
         func enqueueIfRemovable(_ index: Int) {
-            guard !removed[index], canFlood[index] else { return }
-            removed[index] = true
+            let flag = flags[index]
+            guard flag & Flag.removed == 0, flag & Flag.canFlood != 0 else { return }
+            flags[index] = flag | Flag.removed
             queue.append(Int32(index))
         }
 
-        var removedBorderPixels = 0
-        var transparentBorderPixels = 0
-        for x in 0..<width {
-            for index in [x, (height - 1) * width + x] where isSeed[index] {
+        for x in 0..<maskWidth {
+            for index in [x, (maskHeight - 1) * maskWidth + x] where flags[index] & Flag.isSeed != 0 {
                 enqueueIfRemovable(index)
             }
         }
-        for y in 0..<height {
-            for index in [y * width, y * width + width - 1] where isSeed[index] {
+        for y in 0..<maskHeight {
+            for index in [y * maskWidth, y * maskWidth + maskWidth - 1] where flags[index] & Flag.isSeed != 0 {
                 enqueueIfRemovable(index)
             }
         }
@@ -125,21 +226,28 @@ enum CutoutDetector {
         var head = 0
         while head < queue.count {
             if head & 0xFFFFF == 0, Task.isCancelled { return nil }
+            // The frontier is small next to the area it covers: drop what's been handled so the queue stays small.
+            if head >= (1 << 20) {
+                queue.removeSubrange(0..<head)
+                head = 0
+            }
             let index = Int(queue[head])
             head += 1
-            let x = index % width
+            let x = index % maskWidth
             if x > 0 { enqueueIfRemovable(index - 1) }
-            if x < width - 1 { enqueueIfRemovable(index + 1) }
-            if index >= width { enqueueIfRemovable(index - width) }
-            if index + width < count { enqueueIfRemovable(index + width) }
+            if x < maskWidth - 1 { enqueueIfRemovable(index + 1) }
+            if index >= maskWidth { enqueueIfRemovable(index - maskWidth) }
+            if index + maskWidth < count { enqueueIfRemovable(index + maskWidth) }
         }
-
+        queue = []
         guard !Task.isCancelled else { return nil }
 
         // Describe the background from the outer edge.
-        for index in borderIndices(width: width, height: height) {
-            if rgba[index * 4 + 3] < 128 { transparentBorderPixels += 1 }
-            if removed[index] { removedBorderPixels += 1 }
+        var removedBorderPixels = 0
+        var transparentBorderPixels = 0
+        for index in borderIndices(width: maskWidth, height: maskHeight) {
+            if flags[index] & Flag.lowAlpha != 0 { transparentBorderPixels += 1 }
+            if flags[index] & Flag.removed != 0 { removedBorderPixels += 1 }
         }
         let background: Background
         if transparentBorderPixels > 0 {
@@ -153,24 +261,31 @@ enum CutoutDetector {
         // Tight bounds of what is left. Rows and columns with only a few stray pixels are
         // ignored so specks and compression noise do not stretch the box.
         guard !Task.isCancelled else { return nil }
-        var rowCounts = [Int](repeating: 0, count: height)
-        var columnCounts = [Int](repeating: 0, count: width)
-        for y in 0..<height {
-            for x in 0..<width {
-                let index = y * width + x
-                if !removed[index], rgba[index * 4 + 3] > 0 {
+        var rowCounts = [Int](repeating: 0, count: maskHeight)
+        var columnCounts = [Int](repeating: 0, count: maskWidth)
+        for y in 0..<maskHeight {
+            for x in 0..<maskWidth {
+                let flag = flags[y * maskWidth + x]
+                if flag & Flag.removed == 0, flag & Flag.visible != 0 {
                     rowCounts[y] += 1
                     columnCounts[x] += 1
                 }
             }
         }
-        let minRowCount = max(3, width / 250)
-        let minColumnCount = max(3, height / 250)
+        let minRowCount = max(3, maskWidth / 250)
+        let minColumnCount = max(3, maskHeight / 250)
         let rows = rowCounts.indices.filter { rowCounts[$0] >= minRowCount }
         let columns = columnCounts.indices.filter { columnCounts[$0] >= minColumnCount }
         let subjectBounds: CGRect
         if let top = rows.first, let bottom = rows.last, let left = columns.first, let right = columns.last {
-            subjectBounds = CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+            // Back to the image's own pixels (a no-op unless the analysis ran on a reduced grid).
+            let sx = Double(width) / Double(maskWidth)
+            let sy = Double(height) / Double(maskHeight)
+            let x0 = (Double(left) * sx).rounded(.down)
+            let y0 = (Double(top) * sy).rounded(.down)
+            let x1 = min(Double(width), (Double(right + 1) * sx).rounded(.up))
+            let y1 = min(Double(height), (Double(bottom + 1) * sy).rounded(.up))
+            subjectBounds = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
         } else {
             subjectBounds = CGRect(x: 0, y: 0, width: width, height: height)
         }
@@ -181,8 +296,9 @@ enum CutoutDetector {
             height: height,
             subjectBounds: subjectBounds,
             background: background,
-            source: rgba,
-            removed: removed
+            maskWidth: maskWidth,
+            maskHeight: maskHeight,
+            flags: flags
         )
     }
 
@@ -198,22 +314,5 @@ enum CutoutDetector {
             indices.append(y * width + width - 1)
         }
         return indices
-    }
-
-    static func makeImage(from bytes: [UInt8], width: Int, height: Int) -> CGImage? {
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        )
     }
 }

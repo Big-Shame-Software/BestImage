@@ -325,7 +325,9 @@ struct CropSheet: View {
         let image: CGImage? = await Task.detached(priority: .userInitiated) {
             Diagnostics.step("load", Diagnostics.crop) {
                 guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-                return CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+                // Decode now, on this background thread, so later reads of the image don't decode on the main thread.
+                let options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+                return CGImageSourceCreateImageAtIndex(imageSource, 0, options as CFDictionary)
             }
         }.value
         if let image {
@@ -387,8 +389,9 @@ struct CropSheet: View {
             return
         }
         analysis = result
+        // Brush strokes allocate the per-pixel overrides the first time they're needed (150 MB at 150 MP).
         if overrides.count != result.width * result.height {
-            overrides = [UInt8](repeating: 0, count: result.width * result.height)
+            overrides = []
         }
         if !rectIsManual { cropRect = result.subjectBounds }
         refreshPreview()
@@ -397,7 +400,7 @@ struct CropSheet: View {
 
     private func autoDetect() {
         guard let analysis else { return }
-        overrides = [UInt8](repeating: 0, count: analysis.width * analysis.height)
+        overrides = []
         cropRect = analysis.subjectBounds
         rectIsManual = false
         refreshPreview()
@@ -569,7 +572,7 @@ struct CropSheet: View {
     private func saveAll() {
         guard let analysis, let source, !boxes.isEmpty else { return }
         let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
-        let base = showCutout ? (analysis.cutout(overrides: overrides) ?? source) : source
+        let base = showCutout ? (analysis.cutout(from: source, overrides: overrides) ?? source) : source
         // Next to the original, or the folder chosen in Settings.
         let directory: URL
         do {
@@ -615,7 +618,7 @@ struct CropSheet: View {
     /// Rebuilds the cutout preview off the main thread. The current preview stays on screen until the new one is
     /// ready, and a result is dropped if a newer request has started since.
     private func refreshPreview() {
-        guard let analysis else {
+        guard let analysis, let source else {
             preview = nil
             return
         }
@@ -626,7 +629,7 @@ struct CropSheet: View {
         Task {
             let image = await Task.detached(priority: .userInitiated) {
                 Diagnostics.step("cutout(overrides:)", Diagnostics.ui, "off the main thread, \(analysis.width)×\(analysis.height)") {
-                    analysis.cutout(overrides: snapshot)
+                    analysis.cutout(from: source, overrides: snapshot)
                 }
             }.value
             guard generation == previewGeneration else { return }
@@ -664,7 +667,10 @@ struct CropSheet: View {
     }
 
     private func paint(at point: CGPoint, scale: CGFloat) {
-        guard let analysis, overrides.count == analysis.width * analysis.height else { return }
+        guard let analysis else { return }
+        if overrides.count != analysis.width * analysis.height {
+            overrides = [UInt8](repeating: 0, count: analysis.width * analysis.height)
+        }
         let radius = CGFloat(brushRadius) / scale
         let value: UInt8 = mode == .restore ? 1 : 2
         let minX = max(0, Int(floor(point.x - radius)))
@@ -693,7 +699,7 @@ struct CropSheet: View {
             return
         }
 
-        let base = showCutout ? (analysis.cutout(overrides: overrides) ?? source) : source
+        let base = showCutout ? (analysis.cutout(from: source, overrides: overrides) ?? source) : source
         guard let cropped = base.cropping(to: rect) else {
             errorText = "Could not crop this image."
             return

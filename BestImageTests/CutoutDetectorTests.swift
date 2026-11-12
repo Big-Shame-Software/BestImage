@@ -24,6 +24,82 @@ struct CutoutDetectorTests {
         #expect(analysis?.subjectBounds == CGRect(x: 150, y: 100, width: 300, height: 200))
     }
 
+    @Test func theCutoutRemovesTheBackgroundAndKeepsTheSubject() throws {
+        let image = sheet(width: 600, height: 400)
+        let analysis = try #require(CutoutDetector.analyze(image))
+        let cutout = try #require(analysis.cutout(from: image, overrides: []))
+        #expect(cutout.width == 600 && cutout.height == 400)
+        func alpha(_ x: Int, _ y: Int) -> UInt8 {
+            let context = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            context.draw(cutout, in: CGRect(x: -x, y: -(400 - 1 - y), width: 600, height: 400))
+            return context.data!.assumingMemoryBound(to: UInt8.self)[3]
+        }
+        #expect(alpha(5, 5) == 0)       // paper: removed
+        #expect(alpha(300, 200) == 255) // subject: kept
+        #expect(analysis.background == .white)
+    }
+
+    @Test func overridesRestoreAndEraseAreHonoured() throws {
+        let image = sheet(width: 600, height: 400)
+        let analysis = try #require(CutoutDetector.analyze(image))
+        var overrides = [UInt8](repeating: 0, count: 600 * 400)
+        overrides[5 * 600 + 5] = 1        // keep the paper pixel
+        overrides[200 * 600 + 300] = 2    // erase a subject pixel
+        let cutout = try #require(analysis.cutout(from: image, overrides: overrides))
+        func alpha(_ x: Int, _ y: Int) -> UInt8 {
+            let context = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            context.draw(cutout, in: CGRect(x: -x, y: -(400 - 1 - y), width: 600, height: 400))
+            return context.data!.assumingMemoryBound(to: UInt8.self)[3]
+        }
+        #expect(alpha(5, 5) == 255)
+        #expect(alpha(300, 200) == 0)
+    }
+
+    @Test func aTransparentBorderIsDescribedAsTransparent() throws {
+        let context = CGContext(
+            data: nil, width: 300, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.9, alpha: 1))
+        context.fill(CGRect(x: 100, y: 100, width: 100, height: 100))
+        let analysis = try #require(CutoutDetector.analyze(context.makeImage()!))
+        #expect(analysis.background == .transparent)
+        #expect(analysis.subjectBounds == CGRect(x: 100, y: 100, width: 100, height: 100))
+    }
+
+    @Test func maskSizeOnlyShrinksImagesAboveTheLimit() {
+        let small = CutoutDetector.maskSize(width: 4000, height: 3000)
+        #expect(small.width == 4000 && small.height == 3000)
+        let big = CutoutDetector.maskSize(width: 14000, height: 10000)
+        #expect(big.width * big.height <= CutoutDetector.maxAnalysisPixels)
+        #expect(big.width * big.height > CutoutDetector.maxAnalysisPixels * 9 / 10)
+        // The shape is kept.
+        #expect(abs(Double(big.width) / Double(big.height) - 1.4) < 0.01)
+    }
+
+    @Test func aReducedAnalysisScalesBoundsAndMaskBackUp() throws {
+        let image = sheet(width: 600, height: 400)
+        // Force the reduced path: a limit well under the image's 240,000 pixels.
+        let analysis = try #require(CutoutDetector.analyze(image, maxPixels: 60_000))
+        #expect(analysis.maskWidth < analysis.width && analysis.maskHeight < analysis.height)
+        #expect(analysis.width == 600 && analysis.height == 400)
+        // Bounds are in the image's own pixels, within a couple of pixels of the exact block.
+        let bounds = analysis.subjectBounds
+        #expect(abs(bounds.minX - 150) <= 4 && abs(bounds.minY - 100) <= 4)
+        #expect(abs(bounds.maxX - 450) <= 4 && abs(bounds.maxY - 300) <= 4)
+        // The cutout is still full size, with the corner removed and the middle kept.
+        let cutout = try #require(analysis.cutout(from: image, overrides: []))
+        #expect(cutout.width == 600 && cutout.height == 400)
+        #expect(analysis.isRemoved(x: 5, y: 5))
+        #expect(!analysis.isRemoved(x: 300, y: 200))
+    }
+
     @Test func aCancelledAnalysisReturnsNil() async {
         let image = sheet()
         let task = Task { CutoutDetector.analyze(image) }
@@ -55,7 +131,7 @@ struct CutoutDetectorTests {
             Issue.record("analysis failed")
             return
         }
-        let task = Task { analysis.cutout(overrides: []) }
+        let task = Task { analysis.cutout(from: image, overrides: []) }
         task.cancel()
         #expect(await task.value == nil)
     }
