@@ -10,6 +10,14 @@ struct ManualInsets: Equatable {
 
     static let zero = ManualInsets()
 
+    /// The smallest crop, in pixels on each axis, that any edge control can make (or the whole image, if it's smaller).
+    /// Dragging a corner keeps the same minimum.
+    static let minimumSize = 8
+
+    enum Side: CaseIterable {
+        case top, bottom, left, right
+    }
+
     init(top: Int = 0, left: Int = 0, bottom: Int = 0, right: Int = 0) {
         self.top = top
         self.left = left
@@ -27,12 +35,51 @@ struct ManualInsets: Equatable {
         )
     }
 
-    /// The crop rect in top-left-origin pixel coordinates, clamped so each side keeps 1px.
+    subscript(side: Side) -> Int {
+        get {
+            switch side {
+            case .top: top
+            case .bottom: bottom
+            case .left: left
+            case .right: right
+            }
+        }
+        set {
+            switch side {
+            case .top: top = newValue
+            case .bottom: bottom = newValue
+            case .left: left = newValue
+            case .right: right = newValue
+            }
+        }
+    }
+
+    /// Moves one edge to `value`, clamped so it stays inside the image and can't come closer than
+    /// `minimumSize` to its opposite edge. The other three edges don't move.
+    mutating func set(_ side: Side, to value: Int, in imageSize: CGSize) {
+        let width = Int(imageSize.width)
+        let height = Int(imageSize.height)
+        let limit = switch side {
+        case .top: height - max(0, bottom) - Self.minimum(height)
+        case .bottom: height - max(0, top) - Self.minimum(height)
+        case .left: width - max(0, right) - Self.minimum(width)
+        case .right: width - max(0, left) - Self.minimum(width)
+        }
+        self[side] = min(max(0, value), max(0, limit))
+    }
+
+    /// The crop rect in top-left-origin pixel coordinates, inside the image and at least `minimumSize` on each axis.
     func cropRect(in imageSize: CGSize) -> CGRect {
-        let x = CGFloat(max(0, left))
-        let y = CGFloat(max(0, top))
-        let width = max(1, imageSize.width - x - CGFloat(max(0, right)))
-        let height = max(1, imageSize.height - y - CGFloat(max(0, bottom)))
-        return CGRect(x: min(x, imageSize.width - 1), y: min(y, imageSize.height - 1), width: width, height: height)
+        let minWidth = CGFloat(Self.minimum(Int(imageSize.width)))
+        let minHeight = CGFloat(Self.minimum(Int(imageSize.height)))
+        let x = min(CGFloat(max(0, left)), imageSize.width - minWidth)
+        let y = min(CGFloat(max(0, top)), imageSize.height - minHeight)
+        let maxX = max(imageSize.width - CGFloat(max(0, right)), x + minWidth)
+        let maxY = max(imageSize.height - CGFloat(max(0, bottom)), y + minHeight)
+        return CGRect(x: x, y: y, width: maxX - x, height: maxY - y)
+    }
+
+    private static func minimum(_ dimension: Int) -> Int {
+        min(minimumSize, max(1, dimension))
     }
 }

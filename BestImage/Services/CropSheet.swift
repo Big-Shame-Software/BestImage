@@ -74,18 +74,7 @@ struct CropSheet: View {
     @State private var boxes: [CGRect] = []
     @State private var selectedBox = 0
 
-    private enum Side: CaseIterable {
-        case top, bottom, left, right
-
-        var label: String {
-            switch self {
-            case .top: "Top"
-            case .bottom: "Bottom"
-            case .left: "Left"
-            case .right: "Right"
-            }
-        }
-    }
+    private typealias Side = ManualInsets.Side
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -569,7 +558,7 @@ struct CropSheet: View {
 
     private func moveCorner(_ corner: Corner, to point: CGPoint) {
         guard let source else { return }
-        let minSize: CGFloat = 8
+        let minSize = CGFloat(ManualInsets.minimumSize)
         let width = CGFloat(source.width)
         let height = CGFloat(source.height)
         var x0 = cropRect.minX, x1 = cropRect.maxX
@@ -836,24 +825,14 @@ struct CropSheet: View {
     }
 
     private func insetValue(_ side: Side) -> Int {
-        guard let insets = currentInsets else { return 0 }
-        switch side {
-        case .top: return insets.top
-        case .bottom: return insets.bottom
-        case .left: return insets.left
-        case .right: return insets.right
-        }
+        currentInsets?[side] ?? 0
     }
 
     private func setInset(_ side: Side, to value: Int) {
         guard let source, var insets = currentInsets else { return }
-        switch side {
-        case .top: insets.top = value
-        case .bottom: insets.bottom = value
-        case .left: insets.left = value
-        case .right: insets.right = value
-        }
-        cropRect = insets.cropRect(in: CGSize(width: source.width, height: source.height))
+        let size = CGSize(width: source.width, height: source.height)
+        insets.set(side, to: value, in: size)
+        cropRect = insets.cropRect(in: size)
         rectIsManual = true
         lastEdge = side
     }
@@ -985,5 +964,16 @@ struct CornerLoupeView: View {
         let cornerInPatch = CGPoint(x: (corner.x - rect.minX) * zoom, y: (corner.y - rect.minY) * zoom)
         let patchCenter = CGPoint(x: CGFloat(patch.width) * zoom / 2, y: CGFloat(patch.height) * zoom / 2)
         return (patch, CGPoint(x: patchCenter.x - cornerInPatch.x, y: patchCenter.y - cornerInPatch.y))
+    }
+}
+
+private extension ManualInsets.Side {
+    var label: String {
+        switch self {
+        case .top: "Top"
+        case .bottom: "Bottom"
+        case .left: "Left"
+        case .right: "Right"
+        }
     }
 }
