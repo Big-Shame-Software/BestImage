@@ -83,15 +83,13 @@ struct CropSheet: View {
     /// Boxes for split mode, in image pixels. `cropRect` mirrors the selected box.
     @State private var boxes: [CGRect] = []
     @State private var selectedBox = 0
-    /// The edge preview under the cursor, if any: the edges it would move and the pixel it would move them to.
-    @State private var hoveredPixel: LoupeHover?
+    /// The edge preview under the cursor. Held in its own observable object, read only by the edge meter, so moving the
+    /// cursor redraws the meter and not the whole window (and the big preview).
+    @State private var hoverModel = LoupeHoverModel()
+    /// Edge colours already read, so a redraw doesn't crop and draw the strip again.
+    @State private var edgeReadingCache = ImageResultCache<EdgeReadingKey, EdgeColor?>(limit: 128)
 
     private typealias Side = ManualInsets.Side
-
-    private struct LoupeHover: Equatable {
-        var sides: [Side]
-        var pixel: ImagePixel
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -412,13 +410,13 @@ struct CropSheet: View {
     /// Average color of the 1px line just inside `side` of the crop, composited over the
     /// backdrop, so it matches what is on screen.
     /// The colour along an edge, or along the row or column `index` when given (a hover before a click).
-    private func edgeReading(_ side: Side, at index: Int? = nil) -> (r: Int, g: Int, b: Int)? {
+    private func edgeReading(_ side: Side, at index: Int? = nil) -> EdgeColor? {
         Diagnostics.step("edgeReading", Diagnostics.ui, "\(side.label)") {
             computeEdgeReading(side, at: index)
         }
     }
 
-    private func computeEdgeReading(_ side: Side, at index: Int?) -> (r: Int, g: Int, b: Int)? {
+    private func computeEdgeReading(_ side: Side, at index: Int?) -> EdgeColor? {
         guard let source else { return nil }
         let image = showCutout ? (preview ?? source) : source
         let rect = cropRect.integral
@@ -431,8 +429,20 @@ struct CropSheet: View {
         }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let clipped = line.intersection(bounds).integral
-        guard !clipped.isEmpty, let strip = image.cropping(to: clipped) else { return nil }
+        guard !clipped.isEmpty else { return nil }
+        let backdropRGB = backdrop.rgb
+        let key = EdgeReadingKey(
+            x: Int(clipped.minX), y: Int(clipped.minY), width: Int(clipped.width), height: Int(clipped.height),
+            backdropR: backdropRGB.r, backdropG: backdropRGB.g, backdropB: backdropRGB.b
+        )
+        return edgeReadingCache.value(for: image, key: key) {
+            Self.averageColor(of: image, in: clipped, backdrop: backdropRGB)
+        }
+    }
 
+    /// The average colour of `rect` in `image`, with the backdrop showing through any transparency.
+    private static func averageColor(of image: CGImage, in rect: CGRect, backdrop backdropRGB: (r: Int, g: Int, b: Int)) -> EdgeColor? {
+        guard let strip = image.cropping(to: rect) else { return nil }
         let width = strip.width
         let height = strip.height
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
@@ -451,7 +461,6 @@ struct CropSheet: View {
         }
         guard drawn else { return nil }
 
-        let backdropRGB = backdrop.rgb
         var sums = (r: 0, g: 0, b: 0)
         let count = width * height
         for i in 0..<count {
@@ -462,7 +471,7 @@ struct CropSheet: View {
             sums.g += Int(bytes[o + 1]) + backdropRGB.g * showing / 255
             sums.b += Int(bytes[o + 2]) + backdropRGB.b * showing / 255
         }
-        return (sums.r / count, sums.g / count, sums.b / count)
+        return EdgeColor(r: sums.r / count, g: sums.g / count, b: sums.b / count)
     }
 
     /// Name of the closest color in BSSBrand or the backdrop choices. Exact-ish matches
@@ -803,18 +812,21 @@ struct CropSheet: View {
 
                 GroupBox("Edges") {
                     VStack(alignment: .leading, spacing: 10) {
-                        if let hovered = hoveredPixel {
-                            // While the cursor is over an edge preview: the row or column a click would move the edge to.
-                            ForEach(hovered.sides, id: \.self) { side in
-                                edgeMeter(side, at: side == .top || side == .bottom ? hovered.pixel.y : hovered.pixel.x)
+                        // While the cursor is over an edge preview, the meter shows the row or column a click would move
+                        // the edge to; otherwise the edge adjusted last.
+                        EdgeMeterSlot(
+                            hover: hoverModel,
+                            meter: { side, index in edgeMeter(side, at: index) },
+                            fallback: Group {
+                                if let lastEdge {
+                                    edgeMeter(lastEdge)
+                                } else {
+                                    Text("Adjust an edge to read its color.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
-                        } else if let lastEdge {
-                            edgeMeter(lastEdge)
-                        } else {
-                            Text("Adjust an edge to read its color.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        )
                         if let source {
                             let rect = cropRect
                             loupeGrid(image: showCutout ? (preview ?? source) : source, rect: rect)
@@ -888,7 +900,7 @@ struct CropSheet: View {
             sides: sides,
             onHover: { pixel in
                 let next = pixel.map { LoupeHover(sides: sides, pixel: $0) }
-                if next != hoveredPixel { hoveredPixel = next }
+                if next != hoverModel.current { hoverModel.current = next }
             },
             onClick: { pixel in clickEdges(sides, at: pixel) }
         )
@@ -1057,6 +1069,8 @@ struct CornerLoupeView: View {
     var onClick: (ImagePixel) -> Void = { _ in }
 
     @State private var hoverPoint: CGPoint?
+    /// Patches already cut for this image, so a redraw (a hover, say) doesn't crop the image again.
+    @State private var patchCache = ImageResultCache<LoupePatchKey, LoupePatch?>(limit: 24)
 
     private let paneHeight: CGFloat = 86
 
@@ -1068,7 +1082,7 @@ struct CornerLoupeView: View {
             GeometryReader { proxy in
                 let paneSize = proxy.size
                 ZStack {
-                    if let patch = Diagnostics.step("makePatch", Diagnostics.ui, "pane \(title)", { makePatch(paneSize: paneSize) }) {
+                    if let patch = cachedPatch(paneSize: paneSize) {
                         Image(decorative: patch.image, scale: 1)
                             .resizable()
                             .interpolation(.none)
@@ -1149,7 +1163,14 @@ struct CornerLoupeView: View {
         return "Click to move the \(names) \(edge) to \(targets.joined(separator: " and "))"
     }
 
-    private func makePatch(paneSize: CGSize) -> (image: CGImage, offset: CGPoint)? {
+    private func cachedPatch(paneSize: CGSize) -> LoupePatch? {
+        let key = LoupePatchKey(cornerX: corner.x, cornerY: corner.y, zoom: zoom, paneWidth: paneSize.width, paneHeight: paneSize.height)
+        return patchCache.value(for: image, key: key) {
+            Diagnostics.step("makePatch", Diagnostics.ui, "pane \(title)") { makePatch(paneSize: paneSize) }
+        }
+    }
+
+    private func makePatch(paneSize: CGSize) -> LoupePatch? {
         let radiusX = ceil(paneSize.width / 2 / zoom) + 1
         let radiusY = ceil(paneSize.height / 2 / zoom) + 1
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -1163,7 +1184,7 @@ struct CornerLoupeView: View {
 
         let cornerInPatch = CGPoint(x: (corner.x - rect.minX) * zoom, y: (corner.y - rect.minY) * zoom)
         let patchCenter = CGPoint(x: CGFloat(patch.width) * zoom / 2, y: CGFloat(patch.height) * zoom / 2)
-        return (patch, CGPoint(x: patchCenter.x - cornerInPatch.x, y: patchCenter.y - cornerInPatch.y))
+        return LoupePatch(image: patch, offset: CGPoint(x: patchCenter.x - cornerInPatch.x, y: patchCenter.y - cornerInPatch.y))
     }
 }
 
@@ -1176,4 +1197,67 @@ private extension ManualInsets.Side {
         case .right: "Right"
         }
     }
+}
+
+/// One edge preview under the cursor: the edges a click there would move, and the pixel it would move them to.
+struct LoupeHover: Equatable {
+    var sides: [ManualInsets.Side]
+    var pixel: ImagePixel
+}
+
+/// Observable so only the views that read `current` redraw when the cursor moves.
+@Observable
+final class LoupeHoverModel {
+    var current: LoupeHover?
+}
+
+/// An average colour read along an edge.
+struct EdgeColor: Hashable {
+    let r: Int
+    let g: Int
+    let b: Int
+}
+
+/// What identifies an edge reading for one image: the strip read and the backdrop behind any transparency.
+struct EdgeReadingKey: Hashable {
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let backdropR: Int
+    let backdropG: Int
+    let backdropB: Int
+}
+
+/// Shows the meter for the hovered edge preview, or `fallback` when the cursor isn't over one. This view alone reads
+/// the hover model, so a hover redraws it and nothing else.
+private struct EdgeMeterSlot<Meter: View, Fallback: View>: View {
+    let hover: LoupeHoverModel
+    let meter: (ManualInsets.Side, Int?) -> Meter
+    let fallback: Fallback
+
+    var body: some View {
+        if let hovered = hover.current {
+            ForEach(hovered.sides, id: \.self) { side in
+                meter(side, side == .top || side == .bottom ? hovered.pixel.y : hovered.pixel.x)
+            }
+        } else {
+            fallback
+        }
+    }
+}
+
+/// A zoomed piece of the image for an edge preview, and where to place it so the crop line is at the pane's centre.
+struct LoupePatch {
+    let image: CGImage
+    let offset: CGPoint
+}
+
+/// What identifies a patch for one image.
+struct LoupePatchKey: Hashable {
+    let cornerX: CGFloat
+    let cornerY: CGFloat
+    let zoom: CGFloat
+    let paneWidth: CGFloat
+    let paneHeight: CGFloat
 }
