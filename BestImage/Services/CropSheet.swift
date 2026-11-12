@@ -556,8 +556,10 @@ struct CropSheet: View {
         preview = analysis?.cutout(overrides: overrides)
     }
 
-    private func moveCorner(_ corner: Corner, to point: CGPoint) {
+    private func moveCorner(_ corner: Corner, to dragged: CGPoint) {
         guard let source else { return }
+        // Whole pixels only: an edge between pixels would be truncated by ManualInsets and drift by a pixel.
+        let point = CGPoint(x: dragged.x.rounded(), y: dragged.y.rounded())
         let minSize = CGFloat(ManualInsets.minimumSize)
         let width = CGFloat(source.width)
         let height = CGFloat(source.height)
