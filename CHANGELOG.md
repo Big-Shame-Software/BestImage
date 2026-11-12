@@ -2,6 +2,15 @@
 
 All notable changes to BestImage are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and BestImage uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Settings (BestImage > Settings…) for saved crops: save as PNG, optimized JPEG or PNG, or optimized PNG, and save next to the original or into a folder you choose.
+- The Image Optimizer, a Big Shame Software gadget, makes the optimized crops. The About window credits it.
+
+### Changed
+- BestImage now needs macOS 27 and Xcode 27.
+
 ## [1.2.0] - 2026-11-11
 
 ### Added

@@ -1,3 +1,4 @@
+import BSSImageOptimizer
 import SwiftUI
 
 /// Branded About window (styleguide §9): publisher mark, category hero art,
@@ -50,6 +51,8 @@ struct AboutView: View {
                     .accessibilityLabel("Big Shame Software")
                     .padding(.top, 4)
 
+                gadgetCredit
+
                 VStack(spacing: 2) {
                     Text("N©! Big Shame Software 2026")
                     Text("a Big Shame Software app · public domain")
@@ -63,6 +66,25 @@ struct AboutView: View {
         .frame(width: 360)
         .foregroundStyle(colorScheme == .dark ? BSSBrand.cream : BSSBrand.plumInk)
         .background(BSSBrand.surface(colorScheme, category: category))
+    }
+}
+
+extension AboutView {
+    /// The gadgets this app uses: the Image Optimizer's pixel icon (64 px drawn at 32 pt, sharp on Retina) and credit.
+    @ViewBuilder fileprivate var gadgetCredit: some View {
+        HStack(spacing: 10) {
+            if let url = ImageOptimizerGadget.iconURL(scale: 2), let icon = NSImage(contentsOf: url) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.none)
+                    .frame(width: 32, height: 32)
+                    .accessibilityHidden(true)
+            }
+            Text("Crops can be saved with \(ImageOptimizerGadget.name), a Big Shame Software gadget.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
     }
 }
 

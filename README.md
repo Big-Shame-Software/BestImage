@@ -8,7 +8,7 @@
 
 BestImage is a native macOS drag-and-drop utility that sorts image files by Apple Vision's image-aesthetics score.
 
-Apple put a model in Vision that will tell you, on a scale from -1 to 1, how good it thinks a picture looks. BestImage asks it about every image you drop in and writes the answer into the filename, so Finder can do the sorting. I should mention two things up front: it renames your original files, and it's source only, so you'll need macOS 15 and Xcode 16 to build it. The scores are Apple's opinion. We wouldn't dare have one.
+Apple put a model in Vision that will tell you, on a scale from -1 to 1, how good it thinks a picture looks. BestImage asks it about every image you drop in and writes the answer into the filename, so Finder can do the sorting. I should mention two things up front: it renames your original files, and it's source only, so you'll need macOS 27 and Xcode 27 to build it. The scores are Apple's opinion. We wouldn't dare have one.
 
 ## What it does
 
@@ -57,8 +57,8 @@ The sort value is needed because macOS filename sorting does not order negative 
 
 ## Requirements
 
-- macOS 15 or later
-- Xcode 16 or later
+- macOS 27 or later
+- Xcode 27 or later
 - Optional: [ImageMagick](https://imagemagick.org), for **Find Trims** (`brew install imagemagick`)
 
 ## Build

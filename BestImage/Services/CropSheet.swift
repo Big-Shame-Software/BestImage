@@ -521,31 +521,37 @@ struct CropSheet: View {
         guard let analysis, let source, !boxes.isEmpty else { return }
         let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         let base = showCutout ? (analysis.cutout(overrides: overrides) ?? source) : source
-        let directory = job.currentURL.deletingLastPathComponent()
+        // Next to the original, or the folder chosen in Settings.
+        let directory: URL
+        do {
+            directory = try CropWriter.directory(for: job.currentURL)
+        } catch {
+            errorText = error.localizedDescription
+            return
+        }
         let stem = URL(fileURLWithPath: job.originalName).deletingPathExtension().lastPathComponent
             + (showCutout ? "-cutout" : "-crop")
-        var usedNames = Set(((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .map { $0.precomposedStringWithCanonicalMapping.lowercased() })
 
-        var outputs: [(image: CGImage, url: URL)] = []
+        var outputs: [(image: CGImage, stem: String)] = []
         for (index, box) in boxes.enumerated() {
             let rect = box.integral.intersection(bounds)
             guard rect.width >= 1, rect.height >= 1, let cropped = base.cropping(to: rect) else { continue }
-            let name = ScoreFilename.uniqueName(preferred: "\(stem)-\(index + 1).png", usedNames: &usedNames)
-            outputs.append((cropped, directory.appendingPathComponent(name)))
+            outputs.append((cropped, "\(stem)-\(index + 1)"))
         }
         guard !outputs.isEmpty else {
             errorText = "No box has a valid area."
             return
         }
 
+        // The format from Settings; the file names (and extensions) are settled as each one is written.
+        let format = CropWriter.format
         isWorking = true
         errorText = nil
-        statusText = "Saving \(outputs.count) images…"
+        statusText = format.optimizes ? "Optimizing \(outputs.count) images…" : "Saving \(outputs.count) images…"
         let toWrite = outputs
         Task {
             let written = await Task.detached(priority: .userInitiated) {
-                toWrite.compactMap { Self.writePNG($0.image, to: $0.url) ? $0.url : nil }
+                CropWriter.write(toWrite, into: directory, format: format).compactMap { $0 }
             }.value
             isWorking = false
             for url in written { onSaved(url) }
@@ -623,23 +629,28 @@ struct CropSheet: View {
             return
         }
 
-        let directory = job.currentURL.deletingLastPathComponent()
+        // Next to the original, or the folder chosen in Settings.
+        let directory: URL
+        do {
+            directory = try CropWriter.directory(for: job.currentURL)
+        } catch {
+            errorText = error.localizedDescription
+            return
+        }
         let stem = URL(fileURLWithPath: job.originalName).deletingPathExtension().lastPathComponent
             + (showCutout ? "-cutout" : "-crop")
-        var usedNames = Set(((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .map { $0.precomposedStringWithCanonicalMapping.lowercased() })
-        let name = ScoreFilename.uniqueName(preferred: stem + ".png", usedNames: &usedNames)
-        let destination = directory.appendingPathComponent(name)
 
+        // The format from Settings; the name (and extension) is settled when the file is written.
+        let format = CropWriter.format
         isWorking = true
         errorText = nil
-        statusText = "Saving…"
+        statusText = format.optimizes ? "Optimizing…" : "Saving…"
         Task {
             let written = await Task.detached(priority: .userInitiated) {
-                Self.writePNG(cropped, to: destination)
+                CropWriter.write([(cropped, stem)], into: directory, format: format).first ?? nil
             }.value
             isWorking = false
-            if written {
+            if let destination = written {
                 onSaved(destination)
                 close()
             } else {
@@ -913,16 +924,6 @@ struct CropSheet: View {
         }
     }
 
-    nonisolated private static func writePNG(_ image: CGImage, to url: URL) -> Bool {
-        guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else { return false }
-        CGImageDestinationAddImage(destination, image, nil)
-        return CGImageDestinationFinalize(destination)
-    }
 }
 
 
