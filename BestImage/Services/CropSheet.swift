@@ -55,6 +55,9 @@ struct CropSheet: View {
     @State private var zoom: Double = 1
     @State private var shadowLevel = Double(CutoutDetector.defaultShadowLevel)
     @State private var analysisTask: Task<Void, Never>?
+    /// The one analysis that may run for this window; cancelled when a newer one starts or the window closes.
+    @State private var analysisWork: Task<CutoutDetector.Analysis?, Never>?
+    @State private var analysisRun = 0
     /// Counts cutout preview requests; a finished preview is used only if it is still the newest.
     @State private var previewGeneration = 0
     @State private var isUpdatingPreview = false
@@ -126,6 +129,7 @@ struct CropSheet: View {
         .onAppear { Diagnostics.log(Diagnostics.crop, "crop window \(windowID) opened, footprint \(Diagnostics.footprintMB()) MB") }
         .onDisappear {
             analysisTask?.cancel()
+            analysisWork?.cancel()
             Diagnostics.log(Diagnostics.crop, "crop window \(windowID) closed, footprint \(Diagnostics.footprintMB()) MB")
         }
         .onChange(of: shadowLevel) { _, _ in scheduleAnalysis() }
@@ -339,6 +343,7 @@ struct CropSheet: View {
             Diagnostics.log(Diagnostics.analysis, "window \(windowID): shadow changed, cancelling the previous request")
         }
         analysisTask?.cancel()
+        analysisWork?.cancel()
         analysisTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let source else { return }
@@ -351,12 +356,26 @@ struct CropSheet: View {
         statusText = "Finding the subject…"
         let level = Int(shadowLevel)
         let run = Diagnostics.nextRunID()
+        // Only one analysis per window: starting this one cancels any still running.
+        analysisWork?.cancel()
+        analysisRun = run
         Diagnostics.log(Diagnostics.analysis, "window \(windowID) analysis run \(run) started, shadow \(level)")
-        let result = await Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: .userInitiated) {
             Diagnostics.step("CutoutDetector.analyze", Diagnostics.analysis, "run \(run), \(image.width)×\(image.height)") {
                 CutoutDetector.analyze(image, shadowLevel: level)
             }
-        }.value
+        }
+        analysisWork = work
+        let result = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        // Overtaken by a newer run, or cancelled by closing the window: that run owns the status now.
+        guard analysisRun == run, !work.isCancelled else {
+            Diagnostics.log(Diagnostics.analysis, "analysis run \(run) cancelled")
+            return
+        }
         isWorking = false
         Diagnostics.log(Diagnostics.analysis, "analysis run \(run) finished: \(result == nil ? "no result" : "ok")")
 

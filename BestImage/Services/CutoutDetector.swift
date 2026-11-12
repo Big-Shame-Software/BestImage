@@ -31,6 +31,8 @@ enum CutoutDetector {
         func cutout(overrides: [UInt8]) -> CGImage? {
             var bytes = source
             for index in 0..<(width * height) {
+                // Cancelled (a newer preview was requested, or the window closed): stop early.
+                if index & 0xFFFFF == 0, Task.isCancelled { return nil }
                 let override = overrides.isEmpty ? 0 : overrides[index]
                 let isRemoved = override == 2 || (override == 0 && removed[index])
                 guard isRemoved else { continue }
@@ -75,13 +77,14 @@ enum CutoutDetector {
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
-        guard drawn else { return nil }
+        guard drawn, !Task.isCancelled else { return nil }
 
         // Classify every pixel as it looks when composited over white, so transparent pixels
         // count as background.
         var canFlood = [Bool](repeating: false, count: count)   // neutral and at least shadow-bright
         var isSeed = [Bool](repeating: false, count: count)     // neutral and bright enough to start removal
         for i in 0..<count {
+            if i & 0x3FFFF == 0, Task.isCancelled { return nil }
             let o = i * 4
             let alpha = Int(rgba[o + 3])
             let whiteShowing = 255 - alpha
@@ -121,6 +124,7 @@ enum CutoutDetector {
 
         var head = 0
         while head < queue.count {
+            if head & 0xFFFFF == 0, Task.isCancelled { return nil }
             let index = Int(queue[head])
             head += 1
             let x = index % width
@@ -129,6 +133,8 @@ enum CutoutDetector {
             if index >= width { enqueueIfRemovable(index - width) }
             if index + width < count { enqueueIfRemovable(index + width) }
         }
+
+        guard !Task.isCancelled else { return nil }
 
         // Describe the background from the outer edge.
         for index in borderIndices(width: width, height: height) {
@@ -146,6 +152,7 @@ enum CutoutDetector {
 
         // Tight bounds of what is left. Rows and columns with only a few stray pixels are
         // ignored so specks and compression noise do not stretch the box.
+        guard !Task.isCancelled else { return nil }
         var rowCounts = [Int](repeating: 0, count: height)
         var columnCounts = [Int](repeating: 0, count: width)
         for y in 0..<height {
@@ -168,6 +175,7 @@ enum CutoutDetector {
             subjectBounds = CGRect(x: 0, y: 0, width: width, height: height)
         }
 
+        guard !Task.isCancelled else { return nil }
         return Analysis(
             width: width,
             height: height,
