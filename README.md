@@ -72,6 +72,15 @@ xcodebuild -project BestImage.xcodeproj -scheme BestImage -configuration Release
 
 The project uses ad hoc signing, so no Apple developer account is needed. No prebuilt binaries are published.
 
+To watch the crop window's timings and memory while it runs (Debug builds log by default; for Release, set `debugLogging` first):
+
+```bash
+defaults write io.github.big-shame-software.BestImage debugLogging -bool YES
+/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.big-shame-software.BestImage"'
+```
+
+Paths are never logged in Release. To stop, run `defaults delete io.github.big-shame-software.BestImage debugLogging`.
+
 ## Versioning
 
 BestImage uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Changes are listed in [CHANGELOG.md](CHANGELOG.md).

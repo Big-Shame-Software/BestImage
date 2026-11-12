@@ -55,6 +55,8 @@ struct CropSheet: View {
     @State private var zoom: Double = 1
     @State private var shadowLevel = Double(CutoutDetector.defaultShadowLevel)
     @State private var analysisTask: Task<Void, Never>?
+    /// Identifies this crop window in the debug log.
+    @State private var windowID = Diagnostics.nextRunID()
     @State private var mode: Mode = .crop
     /// Brush radius in on-screen points, converted to image pixels when painting.
     @State private var brushRadius: Double = 22
@@ -118,6 +120,11 @@ struct CropSheet: View {
         .padding(20)
         .frame(minWidth: 960, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity, alignment: .topLeading)
         .task { await load() }
+        .onAppear { Diagnostics.log(Diagnostics.crop, "crop window \(windowID) opened, footprint \(Diagnostics.footprintMB()) MB") }
+        .onDisappear {
+            analysisTask?.cancel()
+            Diagnostics.log(Diagnostics.crop, "crop window \(windowID) closed, footprint \(Diagnostics.footprintMB()) MB")
+        }
         .onChange(of: shadowLevel) { _, _ in scheduleAnalysis() }
         .onChange(of: cropRect) { _, newRect in
             if splitting, boxes.indices.contains(selectedBox) { boxes[selectedBox] = newRect }
@@ -306,9 +313,14 @@ struct CropSheet: View {
     private func load() async {
         let url = job.currentURL
         let image: CGImage? = await Task.detached(priority: .userInitiated) {
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            return CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+            Diagnostics.step("load", Diagnostics.crop) {
+                guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+            }
         }.value
+        if let image {
+            Diagnostics.log(Diagnostics.crop, "window \(windowID) decoded \(image.width)×\(image.height)")
+        }
 
         guard let image else {
             errorText = "Could not open this image."
@@ -320,6 +332,9 @@ struct CropSheet: View {
     }
 
     private func scheduleAnalysis() {
+        if analysisTask != nil {
+            Diagnostics.log(Diagnostics.analysis, "window \(windowID): shadow changed, cancelling the previous request")
+        }
         analysisTask?.cancel()
         analysisTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
@@ -332,10 +347,15 @@ struct CropSheet: View {
         isWorking = true
         statusText = "Finding the subject…"
         let level = Int(shadowLevel)
+        let run = Diagnostics.nextRunID()
+        Diagnostics.log(Diagnostics.analysis, "window \(windowID) analysis run \(run) started, shadow \(level)")
         let result = await Task.detached(priority: .userInitiated) {
-            CutoutDetector.analyze(image, shadowLevel: level)
+            Diagnostics.step("CutoutDetector.analyze", Diagnostics.analysis, "run \(run), \(image.width)×\(image.height)") {
+                CutoutDetector.analyze(image, shadowLevel: level)
+            }
         }.value
         isWorking = false
+        Diagnostics.log(Diagnostics.analysis, "analysis run \(run) finished: \(result == nil ? "no result" : "ok")")
 
         guard let result else {
             errorText = "Could not analyze this image."
@@ -365,6 +385,12 @@ struct CropSheet: View {
     /// backdrop, so it matches what is on screen.
     /// The colour along an edge, or along the row or column `index` when given (a hover before a click).
     private func edgeReading(_ side: Side, at index: Int? = nil) -> (r: Int, g: Int, b: Int)? {
+        Diagnostics.step("edgeReading", Diagnostics.ui, "\(side.label)") {
+            computeEdgeReading(side, at: index)
+        }
+    }
+
+    private func computeEdgeReading(_ side: Side, at index: Int?) -> (r: Int, g: Int, b: Int)? {
         guard let source else { return nil }
         let image = showCutout ? (preview ?? source) : source
         let rect = cropRect.integral
@@ -562,7 +588,9 @@ struct CropSheet: View {
     }
 
     private func refreshPreview() {
-        preview = analysis?.cutout(overrides: overrides)
+        preview = Diagnostics.step("cutout(overrides:)", Diagnostics.ui, "on main thread, \(analysis?.width ?? 0)×\(analysis?.height ?? 0)") {
+            analysis?.cutout(overrides: overrides)
+        }
     }
 
     private func moveCorner(_ corner: Corner, to dragged: CGPoint) {
@@ -976,7 +1004,7 @@ struct CornerLoupeView: View {
             GeometryReader { proxy in
                 let paneSize = proxy.size
                 ZStack {
-                    if let patch = makePatch(paneSize: paneSize) {
+                    if let patch = Diagnostics.step("makePatch", Diagnostics.ui, "pane \(title)", { makePatch(paneSize: paneSize) }) {
                         Image(decorative: patch.image, scale: 1)
                             .resizable()
                             .interpolation(.none)

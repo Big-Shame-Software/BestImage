@@ -32,11 +32,14 @@ func runCommand(_ executable: String, _ arguments: [String]) throws -> CommandRe
     process.standardOutput = stdoutPipe
     process.standardError = stderrPipe
 
+    let start = DispatchTime.now().uptimeNanoseconds
     try process.run()
 
     let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
     let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
+
+    Diagnostics.log(Diagnostics.trim, "ran \((executable as NSString).lastPathComponent) \(Diagnostics.redact(arguments)): exit \(process.terminationStatus), \(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms, stdout \(stdoutData.count) B, stderr \(stderrData.count) B, footprint \(Diagnostics.footprintMB()) MB")
 
     let result = CommandResult(
         stdout: String(data: stdoutData, encoding: .utf8) ?? "",
@@ -181,10 +184,15 @@ enum TrimSuggester {
         let original = CGSize(width: width, height: height)
         let trimmer = ImageMagickTrimmer(magickPath: magickPath)
         var kept: [TrimSuggestion] = []
+        let run = Diagnostics.nextRunID()
+        Diagnostics.log(Diagnostics.trim, "trim scan run \(run) started, \(Int(width))×\(Int(height)), \(fuzzLevels.count) fuzz levels")
 
         for fuzz in fuzzLevels {
             let outputURL = workDirectory.appendingPathComponent("fuzz-\(fuzz).png")
-            guard let rect = try? trimmer.trim(inputURL: source, outputURL: outputURL, fuzz: fuzz, background: background) else {
+            let rect = Diagnostics.step("trim fuzz", Diagnostics.trim, "fuzz \(fuzz), run \(run)") {
+                try? trimmer.trim(inputURL: source, outputURL: outputURL, fuzz: fuzz, background: background)
+            }
+            guard let rect else {
                 continue
             }
             try? FileManager.default.removeItem(at: outputURL)
