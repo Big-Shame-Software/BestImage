@@ -22,7 +22,29 @@ enum CommandError: Error, LocalizedError {
     }
 }
 
-func runCommand(_ executable: String, _ arguments: [String]) throws -> CommandResult {
+/// Holds output read on a background thread.
+private final class OutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ newData: Data) {
+        lock.lock()
+        data = newData
+        lock.unlock()
+    }
+
+    var value: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
+/// Runs a tool and collects its output. stdout and stderr are read at the same time, so a tool that writes more than
+/// a pipe holds (64 KB) to either one can't block. Cancelling the calling task terminates the process and throws
+/// `CancellationError`.
+func runCommand(_ executable: String, _ arguments: [String]) async throws -> CommandResult {
+    try Task.checkCancellation()
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -32,13 +54,43 @@ func runCommand(_ executable: String, _ arguments: [String]) throws -> CommandRe
     process.standardOutput = stdoutPipe
     process.standardError = stderrPipe
 
+    let stdoutBuffer = OutputBuffer()
+    let stderrBuffer = OutputBuffer()
+    let group = DispatchGroup()
+
     let start = DispatchTime.now().uptimeNanoseconds
-    try process.run()
+    try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            process.terminationHandler = { _ in continuation.resume() }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(throwing: error)
+                return
+            }
+            // Read both pipes from the moment the process starts, each on its own thread, so neither can fill up
+            // and stall the tool while we wait for the other.
+            for (pipe, buffer) in [(stdoutPipe, stdoutBuffer), (stderrPipe, stderrBuffer)] {
+                group.enter()
+                DispatchQueue.global().async {
+                    buffer.set(pipe.fileHandleForReading.readDataToEndOfFile())
+                    group.leave()
+                }
+            }
+        }
+    } onCancel: {
+        if process.isRunning { process.terminate() }
+    }
 
-    let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
+    // The process has exited; wait for the readers to reach the end of each pipe.
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        group.notify(queue: .global()) { continuation.resume() }
+    }
+    try Task.checkCancellation()
 
+    let stdoutData = stdoutBuffer.value
+    let stderrData = stderrBuffer.value
     Diagnostics.log(Diagnostics.trim, "ran \((executable as NSString).lastPathComponent) \(Diagnostics.redact(arguments)): exit \(process.terminationStatus), \(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) ms, stdout \(stdoutData.count) B, stderr \(stderrData.count) B, footprint \(Diagnostics.footprintMB()) MB")
 
     let result = CommandResult(
@@ -82,7 +134,7 @@ struct ImageMagickTrimmer {
     /// `-trim` only removes pixels matching the corner color, so multi-layer borders need
     /// repeated passes. Returns the crop rect in the input image's pixel coordinates.
     @discardableResult
-    func trim(inputURL: URL, outputURL: URL, fuzz: Int, background: TrimBackground = .auto, maxPasses: Int = 15) throws -> CGRect {
+    func trim(inputURL: URL, outputURL: URL, fuzz: Int, background: TrimBackground = .auto, maxPasses: Int = 15) async throws -> CGRect {
         let workingURL = outputURL.deletingLastPathComponent()
             .appendingPathComponent("working-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: workingURL) }
@@ -94,7 +146,7 @@ struct ImageMagickTrimmer {
             firstPass += ["-bordercolor", background.rawValue.lowercased(), "-border", "1"]
         }
         firstPass += trimArgs + [workingURL.path]
-        let firstOut = try runCommand(magickPath, firstPass)
+        let firstOut = try await runCommand(magickPath, firstPass)
         guard var rect = Self.parseGeometry(firstOut.stdout) else {
             throw NSError(domain: "BestImage", code: 5, userInfo: [
                 NSLocalizedDescriptionKey: "Could not parse trim geometry: \(firstOut.stdout)",
@@ -111,7 +163,8 @@ struct ImageMagickTrimmer {
         let passURL = workingURL.deletingPathExtension().appendingPathExtension("pass.png")
         defer { try? FileManager.default.removeItem(at: passURL) }
         for _ in 1..<maxPasses {
-            guard let passOut = try? runCommand(magickPath, [workingURL.path] + trimArgs + [passURL.path]),
+            try Task.checkCancellation()
+            guard let passOut = try? await runCommand(magickPath, [workingURL.path] + trimArgs + [passURL.path]),
                   let passRect = Self.parseGeometry(passOut.stdout),
                   passRect.width >= 1, passRect.height >= 1
             else { break }
@@ -122,7 +175,7 @@ struct ImageMagickTrimmer {
             _ = try FileManager.default.replaceItemAt(workingURL, withItemAt: passURL)
         }
 
-        _ = try runCommand(magickPath, [workingURL.path, outputURL.path])
+        _ = try await runCommand(magickPath, [workingURL.path, outputURL.path])
         return rect
     }
 
@@ -171,7 +224,7 @@ enum TrimSuggester {
         background: TrimBackground,
         magickPath: String,
         workDirectory: URL
-    ) throws -> [TrimSuggestion] {
+    ) async throws -> [TrimSuggestion] {
         guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
@@ -189,8 +242,16 @@ enum TrimSuggester {
 
         for fuzz in fuzzLevels {
             let outputURL = workDirectory.appendingPathComponent("fuzz-\(fuzz).png")
-            let rect = Diagnostics.step("trim fuzz", Diagnostics.trim, "fuzz \(fuzz), run \(run)") {
-                try? trimmer.trim(inputURL: source, outputURL: outputURL, fuzz: fuzz, background: background)
+            try Task.checkCancellation()
+            let rect: CGRect?
+            do {
+                rect = try await Diagnostics.stepAsync("trim fuzz", Diagnostics.trim, "fuzz \(fuzz), run \(run)") {
+                    try await trimmer.trim(inputURL: source, outputURL: outputURL, fuzz: fuzz, background: background)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                rect = nil
             }
             guard let rect else {
                 continue

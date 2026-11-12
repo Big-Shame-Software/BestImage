@@ -85,6 +85,31 @@ enum Diagnostics {
         return try body()
     }
 
+    /// `step` for async work.
+    @discardableResult
+    static func stepAsync<T>(
+        _ name: StaticString,
+        _ logger: Logger,
+        _ detail: @autoclosure () -> String = "",
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let signpostID = signposter.makeSignpostID()
+        let interval = signposter.beginInterval(name, id: signpostID)
+        let enabled = isEnabled
+        let label = enabled ? "\(name) \(detail())" : ""
+        let before = enabled ? footprintMB() : 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            signposter.endInterval(name, interval)
+            if enabled {
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                let after = footprintMB()
+                logger.debug("\(label, privacy: .public): \(ms, format: .fixed(precision: 1)) ms, footprint \(before, format: .fixed(precision: 1)) → \(after, format: .fixed(precision: 1)) MB")
+            }
+        }
+        return try await body()
+    }
+
     /// A plain log line, only when logging is on.
     static func log(_ logger: Logger, _ message: @autoclosure () -> String) {
         guard isEnabled else { return }

@@ -58,6 +58,8 @@ struct CropSheet: View {
     /// The one analysis that may run for this window; cancelled when a newer one starts or the window closes.
     @State private var analysisWork: Task<CutoutDetector.Analysis?, Never>?
     @State private var analysisRun = 0
+    /// The Find Trims scan, cancelled (and its magick processes stopped) when the window closes.
+    @State private var trimWork: Task<[TrimSuggestion], Error>?
     /// Counts cutout preview requests; a finished preview is used only if it is still the newest.
     @State private var previewGeneration = 0
     @State private var isUpdatingPreview = false
@@ -130,6 +132,7 @@ struct CropSheet: View {
         .onDisappear {
             analysisTask?.cancel()
             analysisWork?.cancel()
+            trimWork?.cancel()
             Diagnostics.log(Diagnostics.crop, "crop window \(windowID) closed, footprint \(Diagnostics.footprintMB()) MB")
         }
         .onChange(of: shadowLevel) { _, _ in scheduleAnalysis() }
@@ -969,19 +972,27 @@ struct CropSheet: View {
         Task {
             defer { try? FileManager.default.removeItem(at: workDirectory) }
             do {
-                let found = try await Task.detached(priority: .userInitiated) {
+                let work = Task.detached(priority: .userInitiated) {
                     try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
-                    return try TrimSuggester.suggestions(
+                    return try await TrimSuggester.suggestions(
                         for: url,
                         background: background,
                         magickPath: magickPath,
                         workDirectory: workDirectory
                     )
-                }.value
+                }
+                trimWork = work
+                let found = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
                 suggestions = found
                 statusText = found.isEmpty
                     ? "No trims found. Try another background."
                     : "\(found.count) trim suggestion\(found.count == 1 ? "" : "s"). Click one to use it."
+            } catch is CancellationError {
+                statusText = "Find Trims stopped."
             } catch {
                 errorText = error.localizedDescription
             }
