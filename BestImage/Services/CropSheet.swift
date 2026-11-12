@@ -55,6 +55,9 @@ struct CropSheet: View {
     @State private var zoom: Double = 1
     @State private var shadowLevel = Double(CutoutDetector.defaultShadowLevel)
     @State private var analysisTask: Task<Void, Never>?
+    /// Counts cutout preview requests; a finished preview is used only if it is still the newest.
+    @State private var previewGeneration = 0
+    @State private var isUpdatingPreview = false
     /// Identifies this crop window in the debug log.
     @State private var windowID = Diagnostics.nextRunID()
     @State private var mode: Mode = .crop
@@ -104,7 +107,7 @@ struct CropSheet: View {
             controls
 
             HStack {
-                Text(errorText ?? statusText)
+                Text(errorText ?? (isUpdatingPreview ? "Updating preview…" : statusText))
                     .font(.caption)
                     .foregroundStyle(errorText == nil ? Color.secondary : Color.red)
                     .lineLimit(2)
@@ -587,9 +590,26 @@ struct CropSheet: View {
         }
     }
 
+    /// Rebuilds the cutout preview off the main thread. The current preview stays on screen until the new one is
+    /// ready, and a result is dropped if a newer request has started since.
     private func refreshPreview() {
-        preview = Diagnostics.step("cutout(overrides:)", Diagnostics.ui, "on main thread, \(analysis?.width ?? 0)×\(analysis?.height ?? 0)") {
-            analysis?.cutout(overrides: overrides)
+        guard let analysis else {
+            preview = nil
+            return
+        }
+        previewGeneration += 1
+        let generation = previewGeneration
+        let snapshot = overrides
+        isUpdatingPreview = true
+        Task {
+            let image = await Task.detached(priority: .userInitiated) {
+                Diagnostics.step("cutout(overrides:)", Diagnostics.ui, "off the main thread, \(analysis.width)×\(analysis.height)") {
+                    analysis.cutout(overrides: snapshot)
+                }
+            }.value
+            guard generation == previewGeneration else { return }
+            preview = image
+            isUpdatingPreview = false
         }
     }
 
