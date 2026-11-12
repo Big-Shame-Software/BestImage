@@ -45,8 +45,10 @@ struct CropSheet: View {
 
     @State private var source: CGImage?
     @State private var analysis: CutoutDetector.Analysis?
-    /// One byte per pixel: 0 = automatic, 1 = restored with the brush, 2 = erased.
-    @State private var overrides: [UInt8] = []
+    /// The brush overrides live in a reference type so SwiftUI never compares the bytes (see `BrushMask`).
+    @State private var brushMask = BrushMask()
+    /// Bumped once per drag event, not per pixel, so the Reset button and the preview notice a stroke.
+    @State private var maskVersion = 0
     @State private var preview: CGImage?
     @State private var cropRect = CGRect.zero
     @State private var rectIsManual = false
@@ -245,7 +247,11 @@ struct CropSheet: View {
                     .onChanged { value in
                         paint(at: CGPoint(x: value.location.x / scale, y: value.location.y / scale), scale: scale)
                     }
-                    .onEnded { _ in refreshPreview() }
+                    .onEnded { _ in
+                        let stroke = brushMask.endStroke()
+                        Diagnostics.log(Diagnostics.ui, "paint stroke: \(stroke.events) events, \(stroke.pixels) pixels, \(String(format: "%.2f", stroke.milliseconds)) ms")
+                        refreshPreview()
+                    }
             )
     }
 
@@ -296,10 +302,11 @@ struct CropSheet: View {
                     .frame(width: 180)
                     .disabled(mode == .crop)
                 Button("Reset Brushes") {
-                    overrides = [UInt8](repeating: 0, count: overrides.count)
+                    brushMask.clear()
+                    maskVersion += 1
                     refreshPreview()
                 }
-                .disabled(!overrides.contains { $0 != 0 })
+                .disabled(!brushMask.hasStrokes || maskVersion < 0)
             }
 
             HStack {
@@ -388,9 +395,7 @@ struct CropSheet: View {
         }
         analysis = result
         // Brush strokes allocate the per-pixel overrides the first time they're needed (150 MB at 150 MP).
-        if overrides.count != result.width * result.height {
-            overrides = []
-        }
+        brushMask.reset(width: result.width, height: result.height)
         if !rectIsManual { cropRect = result.subjectBounds }
         refreshPreview()
         statusText = describe(result.background)
@@ -398,7 +403,8 @@ struct CropSheet: View {
 
     private func autoDetect() {
         guard let analysis else { return }
-        overrides = []
+        brushMask.clear()
+        maskVersion += 1
         cropRect = analysis.subjectBounds
         rectIsManual = false
         refreshPreview()
@@ -581,7 +587,7 @@ struct CropSheet: View {
     private func saveAll() {
         guard let analysis, let source, !boxes.isEmpty else { return }
         let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
-        let base = showCutout ? (analysis.cutout(from: source, overrides: overrides) ?? source) : source
+        let base = showCutout ? (analysis.cutout(from: source, overrides: brushMask.snapshot) ?? source) : source
         // Next to the original, or the folder chosen in Settings.
         let directory: URL
         do {
@@ -633,7 +639,7 @@ struct CropSheet: View {
         }
         previewGeneration += 1
         let generation = previewGeneration
-        let snapshot = overrides
+        let snapshot = brushMask.snapshot
         isUpdatingPreview = true
         Task {
             let image = await Task.detached(priority: .userInitiated) {
@@ -675,28 +681,22 @@ struct CropSheet: View {
         rectIsManual = true
     }
 
+    /// One drag event. Writes only the brush's own pixels into the mask; the full-size cutout is rebuilt when the
+    /// stroke ends, not while it moves.
     private func paint(at point: CGPoint, scale: CGFloat) {
         guard let analysis else { return }
-        if overrides.count != analysis.width * analysis.height {
-            overrides = [UInt8](repeating: 0, count: analysis.width * analysis.height)
+        if brushMask.width != analysis.width || brushMask.height != analysis.height {
+            brushMask.reset(width: analysis.width, height: analysis.height)
         }
-        let radius = CGFloat(brushRadius) / scale
-        let value: UInt8 = mode == .restore ? 1 : 2
-        let minX = max(0, Int(floor(point.x - radius)))
-        let maxX = min(analysis.width - 1, Int(ceil(point.x + radius)))
-        let minY = max(0, Int(floor(point.y - radius)))
-        let maxY = min(analysis.height - 1, Int(ceil(point.y + radius)))
-        guard minX <= maxX, minY <= maxY else { return }
-
-        for y in minY...maxY {
-            for x in minX...maxX {
-                let dx = CGFloat(x) + 0.5 - point.x
-                let dy = CGFloat(y) + 0.5 - point.y
-                if dx * dx + dy * dy <= radius * radius {
-                    overrides[y * analysis.width + x] = value
-                }
-            }
-        }
+        let signpostID = Diagnostics.signposter.makeSignpostID()
+        let interval = Diagnostics.signposter.beginInterval("brush drag event", id: signpostID)
+        brushMask.paint(
+            x: point.x, y: point.y,
+            radius: CGFloat(brushRadius) / scale,
+            value: mode == .restore ? 1 : 2
+        )
+        Diagnostics.signposter.endInterval("brush drag event", interval)
+        maskVersion += 1
     }
 
     private func save() {
@@ -708,7 +708,7 @@ struct CropSheet: View {
             return
         }
 
-        let base = showCutout ? (analysis.cutout(from: source, overrides: overrides) ?? source) : source
+        let base = showCutout ? (analysis.cutout(from: source, overrides: brushMask.snapshot) ?? source) : source
         guard let cropped = base.cropping(to: rect) else {
             errorText = "Could not crop this image."
             return
