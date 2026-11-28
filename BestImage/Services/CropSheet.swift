@@ -52,7 +52,11 @@ struct CropSheet: View {
     @State private var preview: CGImage?
     @State private var cropRect = CGRect.zero
     @State private var rectIsManual = false
-    @State private var showCutout = true
+    /// What the person set with "Cut out background". `showCutout` is what applies to this image.
+    @State private var wantsCutout = true
+    private var showCutout: Bool {
+        CutoutDetector.cutoutApplies(wanted: wantsCutout, background: analysis?.background)
+    }
     /// Display zoom relative to "fit to window". The canvas scrolls when zoomed in.
     @State private var zoom: Double = 1
     @State private var shadowLevel = Double(CutoutDetector.defaultShadowLevel)
@@ -279,7 +283,7 @@ struct CropSheet: View {
                 }
                 .disabled(source == nil)
                 Spacer()
-                Toggle("Cut out background", isOn: $showCutout)
+                Toggle("Cut out background", isOn: Binding(get: { showCutout }, set: { wantsCutout = $0 }))
                     .toggleStyle(.switch)
                     .disabled(analysis?.background == CutoutDetector.Background.none)
                 Picker("Backdrop", selection: $backdrop) {

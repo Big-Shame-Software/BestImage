@@ -37,7 +37,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 7) {
             Text("BestImage")
                 .font(.largeTitle.weight(.semibold))
-            Text("Score images with Apple Vision, then rename them for quick sorting.")
+            Text(copiesScored
+                ? "Score images with Apple Vision, then save a scored copy for quick sorting."
+                : "Score images with Apple Vision, then rename them for quick sorting.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -53,7 +55,7 @@ struct ContentView: View {
                     .foregroundStyle(isDropTargeted ? Color.accentColor : Color.primary)
                     .symbolRenderingMode(.hierarchical)
             }
-            Text(isDropTargeted ? "Release to score and rename" : "Drop images here")
+            Text(isDropTargeted ? (copiesScored ? "Release to score and copy" : "Release to score and rename") : "Drop images here")
                 .font(.title2.weight(.semibold))
             Text(copiesScored
                 ? "Each image is copied with its score, and the original stays as it is. Sort by Name descending to see the best scores first."

@@ -164,3 +164,21 @@ struct CutoutDetectorTests {
         #expect(await task.value == nil)
     }
 }
+
+/// With no background found, the cutout is off, so a plain crop is never named "-cutout".
+struct CutoutAppliesTests {
+    @Test func noBackgroundMeansNoCutout() {
+        #expect(!CutoutDetector.cutoutApplies(wanted: true, background: CutoutDetector.Background.none))
+    }
+
+    @Test func aFoundBackgroundIsCutWhenWanted() {
+        #expect(CutoutDetector.cutoutApplies(wanted: true, background: .white))
+        #expect(CutoutDetector.cutoutApplies(wanted: true, background: .transparent))
+        #expect(!CutoutDetector.cutoutApplies(wanted: false, background: .white))
+    }
+
+    @Test func theWishStandsUntilTheAnalysisFinishes() {
+        #expect(CutoutDetector.cutoutApplies(wanted: true, background: nil))
+        #expect(!CutoutDetector.cutoutApplies(wanted: false, background: nil))
+    }
+}

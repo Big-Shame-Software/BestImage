@@ -2,7 +2,9 @@
 
 All notable changes to BestImage are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and BestImage uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-11-28
+
+**Breaking:** BestImage now needs macOS 27 to run and Xcode 27 to build. It also saves a scored copy of each image by default instead of renaming the original. To rename in place as before, choose BestImage > Settings… and turn off "Copy with score instead of renaming".
 
 ### Added
 - Settings (BestImage > Settings…) for saved crops: save as PNG, optimized JPEG or PNG, or optimized PNG, and save next to the original or into a folder you choose.
@@ -12,12 +14,18 @@ All notable changes to BestImage are documented here. The format follows [Keep a
 
 ### Changed
 - BestImage now needs macOS 27 and Xcode 27.
+- Scoring saves a score-named copy by default. Renaming the originals is now a setting.
 
 ### Fixed
 - The crop window no longer freezes while it builds the cutout preview, and moving the shadow slider cancels the previous analysis instead of starting another on top of it.
 - The crop window uses far less memory on large images (about 1.9 GB at 150 megapixels, where the same slider moves could reach 6.5 GB).
 - Find Trims now scans a reduced copy, so it takes about a minute on a 50-megapixel image instead of a quarter of an hour. It shows progress, has a Stop button, and stops its ImageMagick runs when you close the window.
 - Find Trims could hang forever if ImageMagick wrote a lot of output to stderr.
+- When the crop window found no background to cut out, a plain crop was saved with a name ending in -cutout. The Cut out background switch now shows as off in that case, and the name ends in -crop.
+
+### Known issues
+- Find Trims needs ImageMagick from Homebrew. Without it, the rest of the crop window still works.
+- The app icon has no dark or tinted variants yet.
 
 ## [1.2.0] - 2026-11-11
 

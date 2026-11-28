@@ -10,6 +10,11 @@ BestImage is a native macOS drag-and-drop utility that sorts image files by Appl
 
 Apple put a model in Vision that will tell you, on a scale from -1 to 1, how good it thinks a picture looks. BestImage asks it about every image you drop in and writes the answer into a copy's filename, so Finder can do the sorting. It saves a scored copy and leaves your originals alone, unless you ask it to rename them instead. I should mention up front that it's source only, so you'll need macOS 27 and Xcode 27 to build it. The scores are Apple's opinion. We wouldn't dare have one.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/score-list-dark.png">
+  <img src="docs/images/score-list-light.png" alt="The BestImage window after six sample images were scored. Each row shows the scored copy's name, such as 1.622_score+0.622__city-night.jpg, the status Copied, and the score in green. The list header reads 6 images copied." width="720">
+</picture>
+
 ## What it does
 
 - Scores each image on your Mac with Apple Vision. Nothing is uploaded.
@@ -34,7 +39,7 @@ Apple put a model in Vision that will tell you, on a scale from -1 to 1, how goo
 
 ## Use
 
-1. Drop image files into the window, or click **Choose Images**.
+1. Drop image files into the window, or click **Choose Images…**.
 2. BestImage scores each image and saves a scored copy next to it, or in the folder set in Settings.
 3. In Finder, sort by **Name** descending. The highest scores come first.
 4. To rename the originals instead, choose **BestImage > Settings…** and turn off **Copy with score instead of renaming**. **Restore Original Names** then undoes renames while the files are still listed.
@@ -46,6 +51,8 @@ Apple put a model in Vision that will tell you, on a scale from -1 to 1, how goo
 3. Click **Crop…** next to an image.
 4. Adjust the crop. Use the edge controls, or click a pixel in one of the **Edges** previews to move that edge onto it. Clicking a pixel keeps it in the crop.
 5. Click **Save Copy** (or **Save N Copies** when splitting). The new image is added to the list.
+
+The full guide, with every button and setting and a troubleshooting page, is in [docs](docs/index.md). Start with the [Quick Start](docs/quick-start.md).
 
 ### Filename format
 

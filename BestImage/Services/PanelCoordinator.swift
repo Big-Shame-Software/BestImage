@@ -3,10 +3,11 @@ import UniformTypeIdentifiers
 
 @MainActor
 enum PanelCoordinator {
-    static func chooseImages() -> [URL] {
+    /// `prompt` is the panel's confirm button, so it says what happens next.
+    static func chooseImages(prompt: String) -> [URL] {
         let panel = NSOpenPanel()
         panel.title = "Choose Images"
-        panel.prompt = "Score and Rename"
+        panel.prompt = prompt
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true

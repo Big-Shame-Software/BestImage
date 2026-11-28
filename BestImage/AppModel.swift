@@ -47,7 +47,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseImages() {
-        enqueue(PanelCoordinator.chooseImages())
+        enqueue(PanelCoordinator.chooseImages(prompt: ScoreCopier.isEnabled ? "Score and Copy" : "Score and Rename"))
     }
 
     func enqueue(_ urls: [URL]) {
@@ -174,7 +174,7 @@ final class AppModel: ObservableObject {
             jobs[currentIndex].score = result.overall
             jobs[currentIndex].isUtility = result.isUtility
             jobs[currentIndex].state = .renaming
-            jobs[currentIndex].statusMessage = "Ready to rename"
+            jobs[currentIndex].statusMessage = ScoreCopier.isEnabled ? "Ready to copy" : "Ready to rename"
         } catch is CancellationError {
             updateFailure(id, state: .cancelled, message: "Cancelled")
         } catch {
@@ -192,7 +192,7 @@ final class AppModel: ObservableObject {
                 jobs[index].statusMessage = copied ? "Copied" : "Renamed"
             } else {
                 jobs[index].state = .failed
-                jobs[index].statusMessage = "Rename failed"
+                jobs[index].statusMessage = copied ? "Copy failed" : "Rename failed"
                 jobs[index].errorMessage = result.errorDescription
             }
         }

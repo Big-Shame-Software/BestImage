@@ -48,7 +48,7 @@ struct CropLibraryView: View {
             Text("Cropping does not score or rename files.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Button("Choose Images…") { model.addCropFiles(PanelCoordinator.chooseImages()) }
+            Button("Choose Images…") { model.addCropFiles(PanelCoordinator.chooseImages(prompt: "Add")) }
                 .buttonStyle(.bordered)
         }
         .frame(maxWidth: .infinity, minHeight: 170)

@@ -18,6 +18,12 @@ enum CutoutDetector {
         case none
     }
 
+    /// Whether a cutout is actually made: the person wants one and the analysis found a background to remove.
+    /// Before the analysis finishes (`nil`) the wish stands, so the switch doesn't flicker off while it runs.
+    static func cutoutApplies(wanted: Bool, background: Background?) -> Bool {
+        wanted && background != Background.none
+    }
+
     /// One byte per pixel, packed.
     enum Flag {
         /// Neutral and at least shadow-bright: the flood may pass through it.
